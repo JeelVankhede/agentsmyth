@@ -538,10 +538,11 @@ check('r22-review-council-no-verdict', 'charter scopes the no-verdict rule to th
 // cannot slip in silently.
 //
 // The exemptions are real and named: two are invoked by the CLI rather than by validate-template,
-// and repo-digest is a tool that prints a hash, not a check that can pass or fail.
+// repo-digest is a tool that prints a hash, and approval is the shared signed-approval library
+// (WP-R28a) — neither is a check that can pass or fail.
 const validateTemplateSrc = readFileSync(join(repoRoot, 'scripts/validate-template.mjs'), 'utf8');
 const CLI_INVOKED = new Set(['check-setup-complete.mjs', 'check-commit-coverage.mjs']);
-const NOT_A_CHECK = new Set(['lib.mjs', 'repo-digest.mjs']);
+const NOT_A_CHECK = new Set(['lib.mjs', 'repo-digest.mjs', 'approval.mjs']);
 const validatorFiles = readdirSync(join(repoRoot, 'src/workflow/validators'))
   .filter((f) => f.endsWith('.mjs'))
   .filter((f) => !CLI_INVOKED.has(f) && !NOT_A_CHECK.has(f));
