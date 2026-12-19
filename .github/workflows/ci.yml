@@ -87,5 +87,8 @@ jobs:
       - name: Run consumer sweep tests
         run: npm run consumer-sweep:test
 
+      - name: Run approval library tests
+        run: npm run approval-lib:test
+
       - name: Build docs site
         run: npm run site:build

@@ -1,0 +1,13 @@
+---
+slug: fixture-approval
+version: 1
+artifact: brief
+status: ready-for-next-phase
+manifest_ids: [R1]
+upstream:
+  - user-request
+---
+
+# Fixture brief
+
+A signed artifact used by the approval-library tests.
