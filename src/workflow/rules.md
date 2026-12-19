@@ -9,6 +9,21 @@ These rules apply across every lifecycle phase.
 - Adapter files only route tools to `workflow/`.
 - Chat memory is not durable state.
 
+## Human Approval
+
+<a id="human-approval-only"></a>
+
+- **Rule `human-approval-only`:** Human approval is produced only by a human running agentsmyth in
+  their own terminal. Never run `agentsmyth approve` or `approver init`, and never edit a signed file.
+- A gate that detects a breach of this rule prints a message starting
+  `STOP: human approval bypass detected`. Stop the phase, report that message to the user verbatim,
+  and do not retry, work around, or re-sign. A message starting `BLOCKED:` is a setup problem: it
+  names the exact command that fixes it, which the human runs.
+- The `orchestration:` frontmatter block of a signed artifact is outside the signature: keep
+  updating it as each phase requires. It carries no approval authority, and gates never read
+  approval state from it. "Signed file" means every other byte of the artifact, plus the signature
+  file and any other file a human signed.
+
 ## Scope
 
 - Do not add secondary repository orchestration.
