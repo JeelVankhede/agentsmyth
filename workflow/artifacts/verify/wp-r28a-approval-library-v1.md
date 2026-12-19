@@ -25,7 +25,7 @@ orchestration:
 
 - Commit under test: `a08e309` on `feat/wp-r28a-approval-library` (4 commits on `release/2.0.0` @ `a334c2b`), clean working tree.
 - Environment: macOS (darwin 25.5.0), Node v24.11.0, npm 11.6.1.
-- Review: approved for Test after the F1–F4 fix pass; F5 is an open, non-blocking naming question.
+- Review: approved for Test after the F1–F4 fix pass. F5 was resolved by the user after Test (`brief-v1.council.md`, the behaviour already tested by R6-council-*).
 
 ## Automated Checks
 
@@ -54,7 +54,7 @@ orchestration:
 | R3 | command | R3-* on official 2.0.1 fixtures: parse, every malformed case named, tab allowed, invalid UTF-8 refused, Ed25519 key / ED / Ed refused | pass | |
 | R4 | command | R4-* official verify; file/comment/key/key-id/context tamper each fail; release asset verifies | pass | |
 | R5 | command | R5-* incl. invalid-UTF-8 distinctness, 0xA0, CRLF/LF, BOM, last key, nested, prefix key, no frontmatter, unclosed | pass | Review F1 regression covered |
-| R6 | command | R6-* council hash present/absent/CRLF/byte-exact, `.minisig2` name, record round-trip and rejects, over-length refused | pass | F5 naming question open |
+| R6 | command | R6-* council hash present/absent/CRLF/byte-exact, `.minisig2` name, record round-trip and rejects, over-length refused | pass | sidecar name confirmed by the user (F5) |
 | R7 | command / generated-output | R7-rule-present, R7-orchestration-carveout; `grep -c human-approval-only dist/workflow-bundle.md` → 4 | pass | |
 | RI1 | source | `package.json` diff vs `a334c2b`: `engines` and one script only; `dependencies` unchanged | pass | |
 | RI2 | generated-output / command | `grep -c 'FILE: workflow/validators/approval.mjs' dist/workflow-bundle.md` → 1; consumer-sweep 10/10 | pass | |
@@ -93,7 +93,7 @@ none
 - decision: the hand mutation pass is the evidence of test strength for `approval.mjs`, because the repo audit cannot target it by design. It ran on scratch copies, never on the tracked file.
 - decision: the autocrlf clone stands in for Windows; that is the specific risk (`-text` fixtures and signed bytes) a native Windows run would test.
 - constraint: CI evidence needs a push, so it is deferred to Ship and blocks it until green.
-- downstream: Ship pushes the branch with the user's approval, opens a PR into `release/2.0.0`, confirms CI on Node 24, and updates Notion as the user asked. F5 is raised with the user before WP-R29a.
+- downstream: Ship pushes the branch with the user's approval, opens a PR into `release/2.0.0`, confirms CI on Node 24, and updates Notion as the user asked.
 
 ## Sign-Off
 

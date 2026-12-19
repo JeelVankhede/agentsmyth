@@ -66,6 +66,7 @@ Single-agent review. The task class is Standard, and councils run only for Compl
 - Where: `councilFileFor`: `brief-v1.md` → `brief-v1.council.md`.
 - What: WP-R28 R6 and WP-R29a both write `<artifact>.council.md`. The same specs write the signature as `<artifact>.minisig`, where `<artifact>` is the full file name. Read consistently, that gives `brief-v1.md.council.md`. WP-R29a, which writes the file, isn't built yet. Both forms match the `*.council.md` ignore rule.
 - Recommendation: keep the helper as the single definition of the name, and have WP-R29a import it rather than re-deriving it. Ask the user which form they want; the current form reads better. Not blocking: nothing writes a sidecar yet.
+- Resolution (2026-12-20, user, verbatim): "brief-v1.council.md". The current `councilFileFor` behaviour stands. WP-R29a must import `councilFileFor`, and Ship records the name on the WP-R28/WP-R29a Notion pages.
 
 ## Severity Summary
 
@@ -74,7 +75,7 @@ Single-agent review. The task class is Standard, and councils run only for Compl
 | P0 | 0 | 0 | — | — |
 | P1 | 0 | 1 | F1 | resolved — byte-level canonicalisation; R5-invalid-utf8-distinct and R6-council-byte-exact |
 | P2 | 0 | 1 | F2 | resolved — rules.md carve-out; R7-orchestration-carveout |
-| P3 | 1 | 3 | F3, F4, F5 | F3/F4 resolved; F5 open as a non-blocking naming question to the user |
+| P3 | 0 | 3 | F3, F4, F5 | F3/F4 resolved; F5 resolved by the user: `brief-v1.council.md` (current form kept) |
 
 ## Requirement Coverage
 
@@ -85,7 +86,7 @@ Single-agent review. The task class is Standard, and councils run only for Compl
 | R3 | covered | Official fixtures; each malformed case named; Ed25519 rejected for key and both signature variants. |
 | R4 | covered | Official signature verifies; file, comment, key, key-id and context tampering each fail. Release-asset verification is logged in the task. |
 | R5 | covered | After the F1 fix: byte-exact, including invalid UTF-8 and the 0xA0 indentation case. |
-| R6 | covered | `councilSha256` byte-exact after F1. The F5 sidecar-name question is open; WP-R29a must import `councilFileFor` either way. |
+| R6 | covered | `councilSha256` byte-exact after F1. Sidecar name settled by the user (F5): `<name>.council.md` with `.md` replaced. |
 | R7 | covered | Rule plus the orchestration carve-out (F2) in src and dist. |
 | RI1 | covered | `package.json` diff: engines + script only. |
 | RI2 | covered | Bundle FILE block present; consumer sweep 10/10. |
@@ -126,4 +127,4 @@ Re-reviewed after the Build fix pass logged in the task artifact:
 
 ## Recommendation
 
-**Approve for Test.** F5 (sidecar name) goes to the user as a non-blocking question before WP-R29a starts.
+**Approve for Test.** F5 (sidecar name) is resolved by the user: `brief-v1.council.md`.
