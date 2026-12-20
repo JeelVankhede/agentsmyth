@@ -281,3 +281,23 @@ items:
     next_action: "Two lifecycle enum gaps carried from WP-R18 and still open. `council.cap_source` has no value for a cap the USER raised mid-session — only `configured` and `council-default` exist. `finding-quality.closed_in_phase` has no member for work that returns to Build: WP-R25's Phase 8 was exactly that shape (a Build-phase remediation pass after Review) and had to record `review`, which the schema's own description permits but describes as the exception."
     status: open
     first_seen_run: wp-r25-prerelease-hardening-v1
+  - id: OI-122
+    source: requirement
+    owner: maintainer
+    next_action: "In WP-R28h, propagate the approval library's exit codes 2 (BLOCKED) and 3 (STOP) through `agentsmyth check` (bin/agentsmyth.mjs) and `.githooks/pre-commit`. Today both still stop but flatten every non-zero to 1, so a script cannot tell a refusal from an ordinary validation failure."
+    status: open
+    first_seen_run: wp-r28a-approval-library-v1
+    manifest_ids: [RI4]
+  - id: OI-123
+    source: follow-up
+    owner: workflow owner
+    next_action: "Investigate why the hand YAML parser in validators/lib.mjs read the quoted list scalar \"notion:WP-R28a\" in an artifact's `upstream:` as a mapping. WP-R28a worked around it by renaming the entry to `notion-wp-r28a`. Reproduce, then fix or document the limitation."
+    status: open
+    first_seen_run: wp-r28a-approval-library-v1
+  - id: OI-124
+    source: requirement
+    owner: workflow owner
+    next_action: "Make mutation evidence for src/workflow/validators/approval.mjs reproducible from the repo. `npm run mutation:audit` only targets validators containing `errors.push(`, so WP-R28a's 46/46 hand pass ran from an uncommitted scratchpad harness via the APPROVAL_LIB seam. Either commit that harness as a test script or extend the audit to library modules."
+    status: open
+    first_seen_run: wp-r28a-approval-library-v1
+    manifest_ids: [RI5]
