@@ -243,6 +243,19 @@ function keyIdHex(buf) {
 // `publicKeyText` and `signatureText` are minisign2 texts; `fileBytes` are the exact bytes that
 // were signed (for an artifact: canonicalBytes()). Returns { ok, keyId, trustedComment, reason }.
 export function verify(publicKeyText, fileBytes, signatureText) {
+  return verifyDigest(publicKeyText, createHash('sha256').update(fileBytes).digest(), signatureText);
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+// Same as verify(), given the file's SHA-256 instead of its bytes. minisign 2.x signs the digest,
+// not the file, so a recorded hash can be checked against a signature without the file itself.
+// `sha256` is a 32-byte Buffer or a 64-character hex string.
+export function verifyDigest(publicKeyText, sha256, signatureText) {
+  let digest = null;
+  if (Buffer.isBuffer(sha256) || sha256 instanceof Uint8Array) digest = Buffer.from(sha256);
+  else if (typeof sha256 === 'string' && SHA256_HEX_RE.test(sha256)) digest = Buffer.from(sha256, 'hex');
+  if (!digest || digest.length !== 32) return fail('malformed-digest', 'expected a 32-byte SHA-256 digest or 64 hex characters');
   if (!runtimeSupported()) {
     return fail('unsupported-runtime', `Node.js ${MIN_NODE_VERSION} or later is required (found ${process.version})`);
   }
@@ -253,10 +266,7 @@ export function verify(publicKeyText, fileBytes, signatureText) {
   if (pk.keyId !== sig.keyId) {
     return { ...fail('key-id-mismatch', `signature key id ${sig.keyId} does not match public key ${pk.keyId}`), keyId: sig.keyId };
   }
-  const message = Buffer.concat([
-    createHash('sha256').update(fileBytes).digest(),
-    Buffer.from(sig.trustedComment, 'utf8'),
-  ]);
+  const message = Buffer.concat([digest, Buffer.from(sig.trustedComment, 'utf8')]);
   let key;
   try {
     key = createPublicKey({ key: Buffer.concat([SPKI_PREFIX, pk.publicKey]), format: 'der', type: 'spki' });

@@ -10,7 +10,8 @@
     "bin/",
     "dist/",
     "src/assets/",
-    "validators/"
+    "validators/",
+    "src/workflow/validators/approval.mjs"
   ],
   "engines": {
     "node": ">=24.8.0"

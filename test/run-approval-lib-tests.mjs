@@ -207,6 +207,27 @@ setRunRecordWriter(() => { throw new Error('disk full'); }); refuse({ kind: 'sto
   check('R4-other-context', 'a signature with another context fails', !lib.verify(pubLine, canon, sigFor('agentsmyth')).ok);
 }
 
+// ─── verifyDigest: the same check from a recorded SHA-256 ────────────────────
+
+{
+  const pub = fx('approver.pub');
+  const sig = fx('artifact.md.minisig2');
+  const digest = createHash('sha256').update(lib.canonicalBytes(fx('artifact.md'))).digest();
+  const hex = lib.verifyDigest(pub, digest.toString('hex'), sig);
+  check('VD-hex-verifies', 'verifyDigest accepts the file SHA-256 as hex', hex.ok && hex.keyId === keyIdOf('approver.pub'), JSON.stringify(hex));
+  check('VD-buffer-verifies', 'verifyDigest accepts the file SHA-256 as bytes', lib.verifyDigest(pub, digest, sig).ok);
+  check('VD-upper-hex', 'verifyDigest accepts upper-case hex', lib.verifyDigest(pub, digest.toString('hex').toUpperCase(), sig).ok);
+  const flipped = Buffer.from(digest); flipped[0] ^= 1;
+  const f = lib.verifyDigest(pub, flipped, sig);
+  check('VD-flipped-bit', 'a digest one bit off fails as bad-signature', !f.ok && f.reason === 'bad-signature');
+  for (const [id, bad] of [['short-hex', 'abc'], ['non-hex', 'z'.repeat(64)], ['short-bytes', Buffer.alloc(31)], ['not-a-digest', 42]]) {
+    const r = lib.verifyDigest(pub, bad, sig);
+    check(`VD-${id}`, `a malformed digest (${id}) is refused as malformed-digest`, !r.ok && r.reason === 'malformed-digest');
+  }
+  const other = lib.verifyDigest(fx('other.pub'), digest, sig);
+  check('VD-same-reasons', 'verifyDigest reports the same reasons as verify', !other.ok && other.reason === 'key-id-mismatch');
+}
+
 // ─── RI6: runtime capability ─────────────────────────────────────────────────
 
 {
