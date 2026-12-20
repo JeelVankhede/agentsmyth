@@ -2,7 +2,7 @@
 slug: wp-r28a-approval-library
 version: 1
 artifact: ship
-status: blocked-for-user
+status: ready-for-next-phase
 created: 2026-12-20
 updated: 2026-12-20
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, RI1, RI2, RI3, RI4, RI5, RI6]
@@ -14,10 +14,10 @@ upstream:
   - workflow/artifacts/verify/wp-r28a-approval-library-v1.md
 orchestration:
   phase: ship
-  status: blocked-for-user
+  status: ready-for-next-phase
   next_phase: reflect
   blockers: []
-  user_checkpoint: ship-review
+  user_checkpoint: none
 ---
 
 # WP-R28a shared approval library - Ship
@@ -101,7 +101,9 @@ none
 
 ## Checkpoint Approval
 
-<!-- Waiting for the user's response to this ship decision (merge PR #76). -->
+- Checkpoint: ship-review (merge PR #76 into `release/2.0.0`).
+- User response (2026-12-20, verbatim): "Yes, merge it"
+- CI at approval: run https://github.com/JeelVankhede/agentsmyth/actions/runs/50599463081, `conclusion: success` on head `368697c`.
 
 ## Exit Gate
 
