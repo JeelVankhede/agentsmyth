@@ -67,6 +67,7 @@ jobs:
           npm run agents-md:test
           npm run consumer-sweep:test
           npm run approval-lib:test
+          npm run tools:test
 
       # Deliberately here and not in ci.yml. The audit mutates every validator rule in turn and
       # re-runs three suites for each, so it costs tens of minutes — too slow for every push, and
