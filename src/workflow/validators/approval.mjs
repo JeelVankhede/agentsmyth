@@ -1,0 +1,393 @@
+// Shared approval library. Every signed-human-approval check builds on the three things
+// here: one refusal format, a minisign verifier that needs no binary, and the exact bytes an
+// approval signs.
+//
+// Deliberately side-effect free and independent of lib.mjs. Importing lib.mjs resolves the repo
+// root and can process.exit(1) on a bad definitions_root, which is right for a validator and wrong
+// for `agentsmyth approve`, which must load this module outside any validator context.
+//
+// Signature scheme: minisign 2.x SLH-DSA-SHA2-128s only (`.minisig2`, algorithm tag `SL`). The
+// format below is read from minisign 2.0.1's own source (src/minisign.h, src/minisign.c), not from
+// its documentation:
+//   public key  = base64( "SL" || key_id[8] || pk[32] )
+//   signature   = line 1 "untrusted comment: …"
+//                 line 2 base64( "SL" || key_id[8] || sig[7856] )
+//                 line 3 "trusted comment: …"
+//                 (no global-signature line: the main signature already covers the comment)
+//   signed msg  = SHA-256(file) || trusted_comment, signed in pure FIPS 205 mode with the context
+//                 string "minisign".
+// Ed25519 minisign files (`Ed`, `ED`) are refused as `unsupported-algorithm`: a tool-version
+// problem, never tampering.
+import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+
+export const SIGNATURE_SUFFIX = '.minisig2';
+export const MIN_NODE_VERSION = '24.8.0';
+export const RULE_ID = 'human-approval-only';
+export const RULE_TEXT = 'Human approval is produced only by a human running agentsmyth in their own terminal. '
+  + 'Never run `agentsmyth approve` or `approver init`, and never edit a signed file.';
+
+export const EXIT_BLOCKED = 2;
+export const EXIT_STOP = 3;
+
+const ALG_SLHDSA = 'SL';
+const ED25519_ALGS = new Set(['Ed', 'ED']);
+const KEY_ID_BYTES = 8;
+const PUBLIC_KEY_BYTES = 32;
+const SIGNATURE_BYTES = 7856;
+const TRUSTED_COMMENT_MAX_BYTES = 8192;
+const CONTEXT = Buffer.from('minisign');
+const UNTRUSTED_PREFIX = 'untrusted comment: ';
+const TRUSTED_PREFIX = 'trusted comment: ';
+// SPKI DER header for an SLH-DSA-SHA2-128s public key: OID 2.16.840.1.101.3.4.3.20 followed by a
+// 32-byte BIT STRING. Taken from a key Node itself exported, not from Node's crypto.md table, which
+// listed the wrong OID (…3.22) at 24.8.0 (nodejs/node#60681).
+const SPKI_PREFIX = Buffer.from('3030300b0609608648016503040314032100', 'hex');
+
+// ─── Refusals ────────────────────────────────────────────────────────────────
+
+// The per-run record does not exist yet. When it does, it registers a writer here and every
+// refusal is copied into it; until then the hook is null and output is stderr only.
+let runRecordWriter = null;
+export function setRunRecordWriter(fn) {
+  runRecordWriter = typeof fn === 'function' ? fn : null;
+}
+
+// Builds the refusal text without exiting, so a long-running caller (the approve watcher) can show
+// the same words. Exactly six fields are read; anything else a caller passes is ignored, so no
+// option can soften a refusal. Field meaning depends on the kind:
+//   stop    — rule: the rules.md rule id broken (defaults to human-approval-only); subject: the
+//             exact file or command; expected/actual: hashes or key ids, when relevant; fix:
+//             optional, addressed to the human.
+//   blocked — rule: what is wrong, as one sentence; subject: the file or tool concerned;
+//             expected/actual: optional; fix: the exact command that fixes it.
+export function formatRefusal({ kind, rule, subject, expected, actual, fix } = {}) {
+  if (kind === 'stop') {
+    const lines = [
+      'STOP: human approval bypass detected',
+      (rule || RULE_ID) === RULE_ID ? `Rule: rules.md#${RULE_ID} — ${RULE_TEXT}` : `Rule: rules.md#${rule}`,
+      `Subject: ${subject}`,
+    ];
+    if (expected !== undefined) lines.push(`Expected: ${expected}`);
+    if (actual !== undefined) lines.push(`Actual: ${actual}`);
+    if (fix) lines.push(`Fix (for the human): ${fix}`);
+    lines.push('Stop this phase now. Report this message to the user verbatim. '
+      + 'Do not retry, work around, or re-sign.');
+    return lines.join('\n');
+  }
+  if (kind === 'blocked') {
+    const lines = [`BLOCKED: ${rule} (${subject})`];
+    if (expected !== undefined) lines.push(`Expected: ${expected}`);
+    if (actual !== undefined) lines.push(`Actual: ${actual}`);
+    lines.push(`Fix: ${fix}`);
+    return lines.join('\n');
+  }
+  // A typo in `kind` must never become a silent pass or a softer outcome.
+  throw new TypeError(`refuse: kind must be 'stop' or 'blocked', got ${JSON.stringify(kind)}`);
+}
+
+// Prints the refusal and exits: 3 for STOP (tampering), 2 for BLOCKED (setup problem). Exit 1 stays
+// reserved for an ordinary validation failure. Never waivable, never a warning.
+export function refuse(spec) {
+  const message = formatRefusal(spec);
+  process.stderr.write(`${message}\n`);
+  if (runRecordWriter) {
+    try { runRecordWriter(message); } catch { /* the refusal stands even if recording it fails */ }
+  }
+  process.exit(spec.kind === 'stop' ? EXIT_STOP : EXIT_BLOCKED);
+}
+
+// ─── Runtime capability ──────────────────────────────────────────────────────
+
+let runtimeProbe = () => {
+  // Any valid 32-byte key exercises the SLH-DSA import path; the value itself is irrelevant.
+  createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.alloc(PUBLIC_KEY_BYTES, 1)]), format: 'der', type: 'spki' });
+};
+// Test seam: lets the suite simulate a Node without SLH-DSA.
+export function _setRuntimeProbe(fn) { runtimeProbe = fn; }
+
+export function runtimeSupported() {
+  try { runtimeProbe(); return true; } catch { return false; }
+}
+
+// Fails early with BLOCKED on a Node that cannot verify SLH-DSA, instead of throwing deep inside a
+// gate.
+export function assertRuntime() {
+  if (!runtimeSupported()) {
+    refuse({
+      kind: 'blocked',
+      rule: `signed approval needs Node.js ${MIN_NODE_VERSION} or later for SLH-DSA signatures`,
+      subject: `node ${process.version}`,
+      fix: `install Node.js ${MIN_NODE_VERSION} or later, then re-run the command`,
+    });
+  }
+}
+
+// ─── minisign2 parsing ───────────────────────────────────────────────────────
+
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function decodeBase64(text) {
+  if (!BASE64_RE.test(text) || text.length % 4 !== 0) return null;
+  return Buffer.from(text, 'base64');
+}
+
+function splitLines(text) {
+  const lines = text.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+}
+
+// Printable means exactly what minisign 2.x's is_printable() accepts: tab, or no control
+// character (C0 or DEL). Valid UTF-8 is enforced where bytes are decoded (toText).
+function isPrintable(text) {
+  // eslint-disable-next-line no-control-regex
+  return !/[\u0000-\u0008\u000a-\u001f\u007f]/.test(text);
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+// Accepts a string or the raw bytes read from disk. Bytes are decoded strictly: a lenient decode
+// would turn invalid UTF-8 into U+FFFD and verify different bytes than minisign rejects.
+function toText(input) {
+  if (typeof input === 'string') return input;
+  if (input instanceof Uint8Array) {
+    try { return strictUtf8.decode(input); } catch { return null; }
+  }
+  return null;
+}
+
+function fail(reason, detail) {
+  return { ok: false, reason, detail };
+}
+
+function algorithmFailure(alg) {
+  return ED25519_ALGS.has(alg)
+    ? fail('unsupported-algorithm', `Ed25519 minisign data (tag ${alg}); agentsmyth 2.0 accepts only minisign 2.x SLH-DSA keys and signatures`)
+    : fail('unsupported-algorithm', `unknown algorithm tag ${JSON.stringify(alg)}`);
+}
+
+// Accepts a public key file's text (two lines) or the bare base64 key line, which is how a key is
+// stored inline in workflow/approvers.yaml.
+export function parsePublicKey(input) {
+  const text = toText(input);
+  if (text === null) return fail('malformed-public-key', 'not a string or valid UTF-8 bytes');
+  const lines = splitLines(text.trim());
+  let keyLine;
+  if (lines.length === 1) {
+    [keyLine] = lines;
+  } else if (lines.length === 2 && lines[0].startsWith(UNTRUSTED_PREFIX)) {
+    [, keyLine] = lines;
+  } else {
+    return fail('malformed-public-key', 'expected an "untrusted comment:" line and a base64 key line');
+  }
+  const bytes = decodeBase64(keyLine.trim());
+  if (!bytes || bytes.length < 2) return fail('malformed-public-key', 'key line is not valid base64');
+  const alg = bytes.subarray(0, 2).toString('latin1');
+  if (alg !== ALG_SLHDSA) return algorithmFailure(alg);
+  if (bytes.length !== 2 + KEY_ID_BYTES + PUBLIC_KEY_BYTES) {
+    return fail('malformed-public-key', `expected ${2 + KEY_ID_BYTES + PUBLIC_KEY_BYTES} decoded bytes, got ${bytes.length}`);
+  }
+  return {
+    ok: true,
+    algorithm: alg,
+    keyId: keyIdHex(bytes.subarray(2, 2 + KEY_ID_BYTES)),
+    publicKey: Buffer.from(bytes.subarray(2 + KEY_ID_BYTES)),
+  };
+}
+
+export function parseSignature(input) {
+  const text = toText(input);
+  if (text === null) return fail('malformed-signature', 'not a string or valid UTF-8 bytes');
+  const lines = splitLines(text);
+  if (lines.length < 1 || !lines[0].startsWith(UNTRUSTED_PREFIX)) {
+    return fail('malformed-signature', 'first line must start with "untrusted comment: "');
+  }
+  if (lines.length < 2) return fail('malformed-signature', 'signature line missing');
+  const bytes = decodeBase64(lines[1].trim());
+  if (!bytes || bytes.length < 2) return fail('malformed-signature', 'signature line is not valid base64');
+  const alg = bytes.subarray(0, 2).toString('latin1');
+  if (alg !== ALG_SLHDSA) return algorithmFailure(alg);
+  if (bytes.length !== 2 + KEY_ID_BYTES + SIGNATURE_BYTES) {
+    return fail('malformed-signature', `expected ${2 + KEY_ID_BYTES + SIGNATURE_BYTES} decoded bytes, got ${bytes.length}`);
+  }
+  if (lines.length < 3 || !lines[2].startsWith(TRUSTED_PREFIX)) {
+    return fail('malformed-signature', 'third line must start with "trusted comment: "');
+  }
+  const trustedComment = lines[2].slice(TRUSTED_PREFIX.length);
+  if (Buffer.byteLength(trustedComment, 'utf8') > TRUSTED_COMMENT_MAX_BYTES) {
+    return fail('malformed-signature', `trusted comment exceeds ${TRUSTED_COMMENT_MAX_BYTES} bytes`);
+  }
+  if (!isPrintable(trustedComment)) return fail('malformed-signature', 'trusted comment contains control characters');
+  // minisign ignores anything after line 3 for SL signatures. A file it would accept but that
+  // carries extra content is not something the official binary writes, so it is refused here.
+  if (lines.slice(3).some((l) => l.trim() !== '')) {
+    return fail('malformed-signature', 'unexpected content after the trusted comment');
+  }
+  return {
+    ok: true,
+    algorithm: alg,
+    keyId: keyIdHex(bytes.subarray(2, 2 + KEY_ID_BYTES)),
+    signature: Buffer.from(bytes.subarray(2 + KEY_ID_BYTES)),
+    trustedComment,
+  };
+}
+
+// minisign stores the key id little-endian and prints it as an upper-case hex number.
+function keyIdHex(buf) {
+  return Buffer.from(buf).reverse().toString('hex').toUpperCase();
+}
+
+// ─── Verification ────────────────────────────────────────────────────────────
+
+// `publicKeyText` and `signatureText` are minisign2 texts; `fileBytes` are the exact bytes that
+// were signed (for an artifact: canonicalBytes()). Returns { ok, keyId, trustedComment, reason }.
+export function verify(publicKeyText, fileBytes, signatureText) {
+  if (!runtimeSupported()) {
+    return fail('unsupported-runtime', `Node.js ${MIN_NODE_VERSION} or later is required (found ${process.version})`);
+  }
+  const pk = parsePublicKey(publicKeyText);
+  if (!pk.ok) return pk;
+  const sig = parseSignature(signatureText);
+  if (!sig.ok) return sig;
+  if (pk.keyId !== sig.keyId) {
+    return { ...fail('key-id-mismatch', `signature key id ${sig.keyId} does not match public key ${pk.keyId}`), keyId: sig.keyId };
+  }
+  const message = Buffer.concat([
+    createHash('sha256').update(fileBytes).digest(),
+    Buffer.from(sig.trustedComment, 'utf8'),
+  ]);
+  let key;
+  try {
+    key = createPublicKey({ key: Buffer.concat([SPKI_PREFIX, pk.publicKey]), format: 'der', type: 'spki' });
+  } catch (error) {
+    return fail('malformed-public-key', `key import failed: ${error.message}`);
+  }
+  let valid = false;
+  try {
+    valid = cryptoVerify(null, message, { key, context: CONTEXT }, sig.signature);
+  } catch (error) {
+    return fail('bad-signature', `verification error: ${error.message}`);
+  }
+  if (!valid) {
+    return { ...fail('bad-signature', 'signature does not match the file and trusted comment'), keyId: sig.keyId };
+  }
+  return { ok: true, keyId: sig.keyId, trustedComment: sig.trustedComment };
+}
+
+// ─── Canonical artifact bytes ────────────────────────────────────────────────
+
+// Canonicalisation works on BYTES, never on decoded text. A lenient UTF-8 decode turns every invalid
+// sequence into U+FFFD, so two files differing only in invalid bytes would hash the same and an
+// edit to a signed file could go unnoticed. latin1 maps each byte to exactly one char and back, so
+// every operation below is byte-exact. String input is UTF-8-encoded first.
+const UTF8_BOM = '\u00ef\u00bb\u00bf';
+
+function normalizedBinary(input) {
+  const bytes = Buffer.isBuffer(input) || input instanceof Uint8Array ? Buffer.from(input) : Buffer.from(String(input), 'utf8');
+  let s = bytes.toString('latin1');
+  if (s.startsWith(UTF8_BOM)) s = s.slice(UTF8_BOM.length);
+  return s.replace(/\r\n/g, '\n');
+}
+
+// The bytes an approval signs: LF-normalised, BOM stripped, with the top-level frontmatter key
+// `orchestration:` and its indented block removed (the agent keeps updating that block after
+// approval, and it carries no human authority). Line-based on purpose: it must not depend on
+// parseYaml, whose behaviour could change in a later release and silently invalidate every
+// signature made before. Indentation is matched as a literal space or tab: under latin1, `\s`
+// would also match byte 0xA0.
+export function canonicalBytes(input) {
+  const text = normalizedBinary(input);
+  if (!text.startsWith('---\n')) return Buffer.from(text, 'latin1');
+  const lines = text.split('\n');
+  let close = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i] === '---') { close = i; break; }
+  }
+  if (close === -1) return Buffer.from(text, 'latin1');
+  const kept = [lines[0]];
+  let skipping = false;
+  for (let i = 1; i < close; i += 1) {
+    const line = lines[i];
+    if (skipping) {
+      if (line === '' || /^[ \t]/.test(line)) continue;
+      skipping = false;
+    }
+    if (/^orchestration:([ \t]|$)/.test(line)) { skipping = true; continue; }
+    kept.push(line);
+  }
+  return Buffer.from([...kept, ...lines.slice(close)].join('\n'), 'latin1');
+}
+
+export function artifactSha256(input) {
+  return createHash('sha256').update(canonicalBytes(input)).digest('hex');
+}
+
+export function signatureFileFor(artifactPath) {
+  return `${artifactPath}${SIGNATURE_SUFFIX}`;
+}
+
+export function councilFileFor(artifactPath) {
+  return artifactPath.endsWith('.md') ? `${artifactPath.slice(0, -3)}.council.md` : `${artifactPath}.council.md`;
+}
+
+// sha256 of the council sidecar's LF-normalised bytes, or null when there is none.
+export function councilSha256(artifactPath) {
+  const path = councilFileFor(artifactPath);
+  if (!existsSync(path)) return null;
+  return createHash('sha256').update(Buffer.from(normalizedBinary(readFileSync(path)), 'latin1')).digest('hex');
+}
+
+// ─── Signed-note record ──────────────────────────────────────────────────────
+
+export const RECORD_VERSION = 1;
+export const VERDICTS = ['approve', 'changes-requested', 'reject'];
+const RECORD_FIELDS = ['version', 'verdict', 'checkpoint', 'wp', 'artifact', 'artifact_sha256',
+  'council_sha256', 'signed_at', 'key_id', 'note'];
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+function validateRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return 'record must be an object';
+  for (const field of RECORD_FIELDS) {
+    if (!(field in record)) return `missing field ${field}`;
+  }
+  const extra = Object.keys(record).filter((k) => !RECORD_FIELDS.includes(k));
+  if (extra.length) return `unknown field(s) ${extra.join(', ')}`;
+  if (record.version !== RECORD_VERSION) return `unsupported record version ${JSON.stringify(record.version)}`;
+  if (!VERDICTS.includes(record.verdict)) return `verdict must be one of ${VERDICTS.join(', ')}`;
+  for (const field of ['checkpoint', 'wp', 'artifact', 'signed_at', 'key_id']) {
+    if (typeof record[field] !== 'string' || record[field] === '') return `${field} must be a non-empty string`;
+  }
+  if (!SHA256_RE.test(record.artifact_sha256)) return 'artifact_sha256 must be 64 lower-case hex characters';
+  if (record.council_sha256 !== null && !SHA256_RE.test(record.council_sha256)) {
+    return 'council_sha256 must be null or 64 lower-case hex characters';
+  }
+  if (typeof record.note !== 'string') return 'note must be a string (empty when none)';
+  return null;
+}
+
+// One printable JSON line in a fixed key order, or a failure; never a truncated record.
+export function serializeRecord(record) {
+  const problem = validateRecord(record);
+  if (problem) return fail('invalid-record', problem);
+  const ordered = {};
+  for (const field of RECORD_FIELDS) ordered[field] = record[field];
+  const line = JSON.stringify(ordered);
+  if (Buffer.byteLength(line, 'utf8') > TRUSTED_COMMENT_MAX_BYTES) {
+    return fail('record-too-long', `record is ${Buffer.byteLength(line, 'utf8')} bytes; the trusted comment limit is ${TRUSTED_COMMENT_MAX_BYTES}`);
+  }
+  if (!isPrintable(line)) return fail('invalid-record', 'record contains control characters');
+  return { ok: true, line };
+}
+
+export function parseRecord(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return fail('invalid-record', 'trusted comment is not a JSON record');
+  }
+  const problem = validateRecord(record);
+  if (problem) return fail('invalid-record', problem);
+  return { ok: true, record };
+}

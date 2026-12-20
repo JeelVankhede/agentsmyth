@@ -1,0 +1,2 @@
+# Signatures cover exact bytes: never let git rewrite line endings here.
+* -text

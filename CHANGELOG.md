@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking
+
+- **Node.js 24.8.0 or later is now required** (was 20). Signed human approval (WP-R28) verifies
+  minisign 2.x post-quantum signatures (SLH-DSA-SHA2-128s), and Node's built-in crypto supports
+  SLH-DSA only from 24.8.0. CI and release now run on Node 24.
+
+### Added
+
+- `rules.md` gains the `human-approval-only` rule: approval is produced only by a human running
+  agentsmyth in their own terminal; agents never run `agentsmyth approve` or `approver init` and
+  never edit a signed file.
+
 ## [1.1.1] - 2026-10-12
 
 Bug-fix release for two defects reported from a repository upgraded to 1.1.0.

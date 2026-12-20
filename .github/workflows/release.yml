@@ -34,14 +34,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      # Node 20 bundles npm 10.x, which does not perform the OIDC token exchange
-      # for Trusted Publishing (requires npm >= 11.5.1). Without this, `npm publish`
-      # runs unauthenticated and the registry returns a masked E404.
-      # Pin to npm 11: it has OIDC support and still runs on Node 20
-      # (node ^20.17.0 || >=22). npm 12 drops Node 20 (requires node ^22 || ^24).
+      # Trusted Publishing needs npm >= 11.5.1 for the OIDC token exchange; older npm
+      # publishes unauthenticated and the registry returns a masked E404. Node 24 bundles
+      # npm 11, so this pin is now a guarantee rather than an upgrade: it keeps the publish
+      # path on a known-OIDC-capable npm if the runner's bundled npm ever changes.
       - name: Upgrade npm for OIDC Trusted Publishing
         run: npm install -g npm@11
 
@@ -67,6 +66,7 @@ jobs:
           npm run domain-placeholders:test
           npm run agents-md:test
           npm run consumer-sweep:test
+          npm run approval-lib:test
 
       # Deliberately here and not in ci.yml. The audit mutates every validator rule in turn and
       # re-runs three suites for each, so it costs tens of minutes — too slow for every push, and
