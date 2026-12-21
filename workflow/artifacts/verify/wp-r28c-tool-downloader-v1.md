@@ -4,7 +4,7 @@ version: 1
 artifact: verify
 status: ready-for-next-phase
 created: 2026-12-21
-updated: 2026-12-21
+updated: 2026-12-22
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, RI1, RI2, RI3, RI4, RI5, RI6, RI7]
 upstream:
   - workflow/artifacts/briefs/wp-r28c-tool-downloader-v1.md
@@ -111,6 +111,18 @@ All of these were run this session at `ba2b6c5`. Raw output is in scratchpad `r2
 ## Findings
 
 none. Review F1 and F2 were resolved before Test (review artifact).
+
+**Added at Ship (2026-12-22).** The first CI runs on ubuntu-latest found two defects in the test suite. Both were fixed on this branch.
+
+- **`3f2320b`: fixture archives stored `./member`.** The suite built them with `tar -C src .`. bsdtar matches `member` against `./member` and GNU tar does not, so every install case failed on Linux ("Not found in archive"), and a follow-on crash hid the rest of the suite.
+  - Fixed by naming the top-level entries instead of `.`.
+  - The new check `FX-member-names` fails on the old form with any tar. Locally, the old form lists `./fixture-test/tool` and the new one `fixture-test/tool`.
+  - The product was never affected: the real release archives store plain names (`tar -t` of every pinned asset was checked).
+- **`063f420`: the inert-import probe counted Node's own reads.** Node v24.24.0's ESM loader reads module source through the public `fs.readFileSync`.
+  - The probe now counts only calls with `tools.mjs` or `approval.mjs` on the stack, matched by real path.
+  - The CI log confirms the cause: `calls from outside the modules (Node itself): ["readFileSync","readFileSync"]`.
+
+After the fixes: local `tools:test` 93/93, `tools:mutation` 55/55 killed, and CI run 50875117555 passed, with tools 92/92 on Linux and the zip check skipped.
 
 ## Skipped Checks
 
