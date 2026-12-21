@@ -5,7 +5,7 @@
 // so no binary is committed. The real pinned downloads are exercised once, by hand, at Test.
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -576,18 +576,32 @@ const message = (r) => approval.formatRefusal(r);
   const probe = join(dir, 'probe.mjs');
   writeFileSync(probe, `
     import fs from 'node:fs'; import https from 'node:https'; import cp from 'node:child_process'; import { syncBuiltinESMExports } from 'node:module';
+    // A call counts only when the modules' own code is on the stack. Node's ESM loader reads each
+    // module's source through the public fs.readFileSync in some 24.x releases (seen on v24.24.0),
+    // and that is Node loading the module, not the module doing something on import.
+    // Real paths: the ESM loader names a module by its real path, and tmpdir() can be a symlink.
+    const OWN = [${JSON.stringify(pathToFileURL(realpathSync(LIB)).href)}, ${JSON.stringify(pathToFileURL(realpathSync(join(repoRoot, 'src/workflow/validators/approval.mjs'))).href)}];
     const calls = [];
+    const other = [];
     for (const [mod, names] of [[fs, ['mkdirSync', 'mkdtempSync', 'writeFileSync', 'createWriteStream', 'renameSync', 'rmSync', 'readFileSync', 'existsSync', 'statSync']], [https, ['get', 'request']], [cp, ['execFileSync', 'execFile', 'spawn']]]) {
-      for (const n of names) { const orig = mod[n]; mod[n] = (...a) => { calls.push(n); return orig(...a); }; }
+      for (const n of names) {
+        const orig = mod[n];
+        mod[n] = (...a) => {
+          const stack = new Error().stack;
+          (OWN.some((u) => stack.includes(u)) ? calls : other).push(n);
+          return orig(...a);
+        };
+      }
     }
     syncBuiltinESMExports();
     const before = calls.length;
     await import(${JSON.stringify(pathToFileURL(LIB).href)});
     // Give any deferred work an import might have started (a promise, a timer) time to run.
     await new Promise((r) => setTimeout(r, 200));
+    console.error('calls from outside the modules (Node itself): ' + JSON.stringify(other));
     console.log(JSON.stringify(calls.slice(before)));
   `);
-  const out = execFileSync(process.execPath, [probe], { encoding: 'utf8' }).trim().split('\n').pop();
+  const out = execFileSync(process.execPath, [probe], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim().split('\n').pop();
   // approval.mjs is imported too; neither module may touch the filesystem, network or processes.
   check('R7-import-inert', 'importing the module makes no network, file or process call', out === '[]', out);
 
