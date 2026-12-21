@@ -10,7 +10,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -263,6 +263,15 @@ const message = (r) => approval.formatRefusal(r);
   check('R2-cache-wins', 'a verified earlier install is reused, with no request', first.source === 'download' && second.ok && second.source === 'cache' && second.path === first.path && requests.length === 0);
   check('R2-versioned-cache', 'the install lives in a versioned directory under binDir',
     first.path === join(ctx.binDir, 'minisign-2.0.1', 'minisign'), first.path);
+
+  // A relative --minisign-path or PATH entry comes back absolute, so it still names the binary if
+  // the caller later changes directory.
+  const relFlag = await tools.resolveTool('minisign', { pathOverride: relative(process.cwd(), good) }, ctxFor(pins));
+  check('R2-flag-absolute', 'a relative --minisign-path is returned as an absolute path',
+    relFlag.ok && isAbsolute(relFlag.path) && relFlag.path === good, JSON.stringify(relFlag));
+  const relPath = await tools.resolveTool('minisign', {}, ctxFor(pins, { env: { PATH: relative(process.cwd(), pathDir) } }));
+  check('R2-path-absolute', 'a relative PATH entry gives an absolute path',
+    relPath.ok && relPath.source === 'path' && isAbsolute(relPath.path) && relPath.path === join(pathDir, 'minisign'), JSON.stringify(relPath));
 }
 
 // ─── R3: download behaviour ──────────────────────────────────────────────────
@@ -457,6 +466,51 @@ const message = (r) => approval.formatRefusal(r);
   writeFileSync(fileAsBin, 'a file, not a directory');
   const binDirFail = await tools.resolveTool('minisign', {}, { ...ctxFor(pinsFor('minisign', HOST, archive, { url: `${BASE}/r5/a.tar.gz` })), binDir: join(fileAsBin, 'sub') });
   check('R5-bin-dir-unwritable', 'a binDir that cannot be created is BLOCKED', !binDirFail.ok && binDirFail.kind === 'blocked' && binDirFail.reason === 'bin-dir', JSON.stringify(binDirFail));
+
+  // A binDir that exists but is read-only (left root-owned by a sudo run, say): creating it succeeds,
+  // so the temporary directory is what fails, and that must be BLOCKED too, not a crash.
+  const roCtx = ctxFor(pinsFor('minisign', HOST, archive, { url: `${BASE}/r5/a.tar.gz` }));
+  mkdirSync(roCtx.binDir, { recursive: true });
+  chmodSync(roCtx.binDir, 0o555);
+  let roResult;
+  try { roResult = await tools.resolveTool('minisign', {}, roCtx); } catch (error) { roResult = { threw: error.code ?? error.message }; }
+  const roChild = await childEnsure('minisign', roCtx);
+  chmodSync(roCtx.binDir, 0o755);
+  check('R5-bin-dir-read-only', 'an existing read-only binDir is BLOCKED with the URL and both alternatives',
+    roResult.ok === false && roResult.kind === 'blocked' && roResult.reason === 'bin-dir' && message(roResult).includes(`${BASE}/r5/a.tar.gz`) && message(roResult).includes('--minisign-path'), JSON.stringify(roResult));
+  check('R5-bin-dir-read-only-exit-2', 'ensureTool exits 2 with a BLOCKED message for a read-only binDir',
+    roChild.code === 2 && roChild.stderr.startsWith('BLOCKED:'), `${roChild.code} ${roChild.stderr}`);
+
+  // Something other than a readable file at the install path is a setup problem, not tampering.
+  const dirCtx = ctxFor(pinsFor('minisign', HOST, archive, { url: `${BASE}/r5/a.tar.gz` }));
+  mkdirSync(join(dirCtx.binDir, 'minisign-2.0.1', 'minisign'), { recursive: true });
+  let dirResult;
+  try { dirResult = await tools.resolveTool('minisign', {}, dirCtx); } catch (error) { dirResult = { threw: error.code ?? error.message }; }
+  const dirChild = await childEnsure('minisign', dirCtx);
+  check('R5-cache-unreadable', 'a directory at the install path is BLOCKED, naming the path and both alternatives',
+    dirResult.ok === false && dirResult.kind === 'blocked' && dirResult.reason === 'cache-unreadable'
+    && message(dirResult).includes(join(dirCtx.binDir, 'minisign-2.0.1', 'minisign')) && message(dirResult).includes('--minisign-path'), JSON.stringify(dirResult));
+  check('R5-cache-unreadable-exit-2', 'ensureTool exits 2, not 3, for a directory at the install path',
+    dirChild.code === 2 && dirChild.stderr.startsWith('BLOCKED:'), `${dirChild.code} ${dirChild.stderr}`);
+
+  // A file where the versioned directory should be: the install step cannot create its directory.
+  const fileCtx = ctxFor(pinsFor('minisign', HOST, archive, { url: `${BASE}/r5/a.tar.gz` }));
+  mkdirSync(fileCtx.binDir, { recursive: true });
+  writeFileSync(join(fileCtx.binDir, 'minisign-2.0.1'), 'a file, not a directory');
+  let fileResult;
+  try { fileResult = await tools.resolveTool('minisign', {}, fileCtx); } catch (error) { fileResult = { threw: error.code ?? error.message }; }
+  check('R5-version-dir-is-file', 'a file in place of the versioned directory is BLOCKED at install, leaving no temporary files',
+    fileResult.ok === false && fileResult.kind === 'blocked' && fileResult.reason === 'install' && !tmpLeft(fileCtx.binDir), JSON.stringify(fileResult));
+
+  // installBinary with a directory in the way returns a failure rather than throwing.
+  const dirTarget = join(scratch('dirtarget'), 'minisign');
+  mkdirSync(join(dirTarget, 'inner'), { recursive: true });
+  const intoDirSource = join(scratch('incoming'), 'minisign');
+  writeFileSync(intoDirSource, archive.binary);
+  let intoDir;
+  try { intoDir = tools.installBinary(intoDirSource, dirTarget, sha(archive.binary)); } catch (error) { intoDir = { threw: error.code ?? error.message }; }
+  check('R5-install-onto-directory', 'installBinary onto a non-empty directory reports a failure instead of throwing',
+    intoDir.ok === false && typeof intoDir.detail === 'string', JSON.stringify(intoDir));
 }
 
 // ─── R6: failure messages ────────────────────────────────────────────────────

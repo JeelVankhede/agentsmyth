@@ -51,9 +51,9 @@ orchestration:
 - `src/workflow/validators/approval.mjs` — new export `verifyDigest(pub, sha256, sig)`; `verify` hashes the bytes and delegates to it; new failure reason `malformed-digest` — IDs: R1, RI2
 - `test/run-approval-lib-tests.mjs` — 9 `VD-*` checks (hex, bytes, upper-case, flipped bit, four malformed digests, same reasons as `verify`) — IDs: R1
 - `package.json` — `files` += `src/workflow/validators/approval.mjs`; scripts `tools:test`, `tools:mutation` — IDs: RI2, RI5
-- `bin/tools.mjs` (new) — pinned table (11 entries), PATH lookup, version probe, tar command, download with redirects/proxy/timeout, install, `resolveTool`, `ensureTool` — IDs: R1–R7, RI2, RI3
-- `test/run-tools-tests.mjs` (new) — 84 checks on loopback only — IDs: R1–R7, RI1, RI2, RI3, RI4, RI7
-- `test/mutate-tools.mjs` (new) — committed hand-mutation harness, 48 mutants — IDs: RI6
+- `bin/tools.mjs` (new) — pinned table (11 entries), PATH lookup, version probe, tar command, download with redirects/proxy/timeout, install, `resolveTool`, `ensureTool` — IDs: R1, R2, R3, R4, R5, R6, R7, RI2, RI3
+- `test/run-tools-tests.mjs` (new) — 92 checks on loopback only — IDs: R1, R2, R3, R4, R5, R6, R7, RI1, RI2, RI3, RI4, RI7
+- `test/mutate-tools.mjs` (new) — committed hand-mutation harness, 55 mutants — IDs: RI6
 - `test/fixtures/tools/` (new) — `localhost.crt`/`localhost.key` (test-only), three official `minisign-2.0.1-*.minisig2`, `README.md` (provenance and the pinned table), `.gitattributes` (`* -text`) — IDs: R1, RI4, RI7
 - `.github/workflows/ci.yml` — step `npm run tools:test` — IDs: RI5
 - `.github/workflows/release.yml` — `npm run tools:test` in Verify — IDs: RI5
@@ -85,6 +85,11 @@ orchestration:
   - Final: 84/84, and 48 of 48 mutants killed.
 - **Phase 4.** Scripts, both workflows and the changelog. `conformance:test` 57/57.
 - **Phase 5.** The full suite list and the live smoke test, below.
+- **Review fix pass (2026-12-21), for review F1 and F2.**
+  - F1: `mkdtempSync` now sits inside the `bin-dir` check. `installBinary` creates its directory inside its try, and its race fallback uses `hasHash`, which returns false instead of throwing. A non-file at the install path is BLOCKED `cache-unreadable`, not STOP.
+  - F2: `--<tool>-path` and PATH hits are returned through `resolve()`.
+  - Eight checks added: `R2-flag-absolute`, `R2-path-absolute`, `R5-bin-dir-read-only` (+ `-exit-2`), `R5-cache-unreadable` (+ `-exit-2`), `R5-version-dir-is-file`, `R5-install-onto-directory`.
+  - Seven mutants added, one reverting each fix, and the two rename-race mutants retargeted at `hasHash`. Result: 92/92, and 55 of 55 mutants killed.
 
 ## Verification Items
 
@@ -113,8 +118,8 @@ orchestration:
 | `npm run approval-lib:test` | pass | `100/100 approval-library checks passed` |
 | `npm pack --dry-run` | pass | lists `src/workflow/validators/approval.mjs` (19.6 kB) and `bin/tools.mjs` |
 | scratch `phase2-gate.mjs` (real official archives, local HTTPS) | pass | `11/11 pinned entries installed from the official archives` |
-| `npm run tools:test` | pass | `84/84 tool-downloader checks passed` (about 3 s) |
-| `npm run tools:mutation` | pass | `mutate-tools: 48 mutants, 48 killed, 0 survived` (about 4 min) |
+| `npm run tools:test` | pass | `92/92 tool-downloader checks passed` (after the review fix pass; 84/84 before it) |
+| `npm run tools:mutation` | pass | `mutate-tools: 55 mutants, 55 killed, 0 survived` (after the review fix pass; 48/48 before it) |
 | `npm run build` | pass | `build-bundle: ok`, `copied bin/prompts.mjs` |
 | `npm run validate` | pass | exit 0; `render-adapters: adapter shims are current` |
 | `npm run violations:test` | pass | `123/123 council and lifecycle fixtures emit exactly one error` |
@@ -154,3 +159,4 @@ none
 | Phase 3 | done | 2026-12-20 | 84/84; 48/48 mutants killed after five test gaps were closed |
 | Phase 4 | done | 2026-12-20 | conformance 57/57 |
 | Phase 5 | done | 2026-12-20 | all suites green; live smoke direct and via proxy |
+| Review fix pass | done | 2026-12-21 | F1, F2 fixed; 92/92; 55/55 mutants killed; every `:test` script, build and validate exit 0 |

@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { accessSync, chmodSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { join, win32 } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 // Shipped in the npm package via package.json `files`, so this path resolves both in the source
 // repo and in an install. The refusal text must come from here, never from a copy.
 import { refuse } from '../src/workflow/validators/approval.mjs';
@@ -124,7 +124,8 @@ function isExecutableFile(path, platform) {
 
 // Walks PATH by hand: no shell, and the same behaviour on every platform. On Windows each PATHEXT
 // extension is tried, as cmd.exe would. `platform` picks the PATH separator and extensions; paths
-// are joined the host's way, which is the same platform outside the suite.
+// are joined the host's way, which is the same platform outside the suite. A relative PATH entry
+// (such as `.`) is resolved, so the result stays valid if the caller later changes directory.
 export function findOnPath(name, env, platform) {
   const pathValue = env.PATH ?? env.Path ?? '';
   const sep = platform === 'win32' ? ';' : ':';
@@ -133,7 +134,7 @@ export function findOnPath(name, env, platform) {
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = join(dir, name + ext);
-      if (isExecutableFile(candidate, platform)) return candidate;
+      if (isExecutableFile(candidate, platform)) return resolve(candidate);
     }
   }
   return null;
@@ -247,14 +248,19 @@ export function download(url, dest, ctx, hops = 0) {
 // a file another process has open; if a concurrent install already put the same verified binary
 // there, that is the outcome we wanted, so it counts as installed.
 export function installBinary(extracted, target, binarySha256) {
-  mkdirSync(join(target, '..'), { recursive: true });
   try {
+    mkdirSync(join(target, '..'), { recursive: true });
     renameSync(extracted, target);
     return { ok: true };
   } catch (error) {
-    if (existsSync(target) && sha256File(target) === binarySha256) return { ok: true };
+    if (hasHash(target, binarySha256)) return { ok: true };
     return { ok: false, detail: error.code ?? error.message };
   }
+}
+
+// True only for a readable file with that hash; a missing path or a directory is simply false.
+function hasHash(path, sha256) {
+  try { return sha256File(path) === sha256; } catch { return false; }
 }
 
 // ─── Resolution ──────────────────────────────────────────────────────────────
@@ -294,7 +300,7 @@ export async function resolveTool(tool, { pathOverride } = {}, ctx = defaultCont
         fix: `pass ${spec.flag} <path to ${spec.requirement}>, or omit it to let agentsmyth install ${tool} ${spec.version}`,
       });
     }
-    return { ok: true, path: pathOverride, source: 'flag' };
+    return { ok: true, path: resolve(pathOverride), source: 'flag' };
   }
 
   // 2. PATH.
@@ -313,7 +319,19 @@ export async function resolveTool(tool, { pathOverride } = {}, ctx = defaultCont
   // 3. An earlier install, re-hashed every time: a file that no longer matches the pin was changed.
   const target = installPath(tool, ctx);
   if (existsSync(target)) {
-    const actual = sha256File(target);
+    let actual;
+    try {
+      actual = sha256File(target);
+    } catch (error) {
+      // Something that is not a readable file (a directory, say) is in the way. That is a setup
+      // problem, not evidence that the binary was changed.
+      return blocked('cache-unreadable', {
+        rule: `cannot read the installed ${tool} at ${target} (${error.code ?? error.message})`,
+        subject: target,
+        expected: `a file with SHA-256 ${pin.binarySha256}`,
+        fix: `remove ${target} so agentsmyth can install ${tool} ${spec.version} again; or ${alternatives(tool, spec)}`,
+      });
+    }
     if (actual !== pin.binarySha256) return tampered('cached-binary-changed', target, pin.binarySha256, actual);
     return { ok: true, path: target, source: 'cache' };
   }
@@ -328,14 +346,17 @@ export async function resolveTool(tool, { pathOverride } = {}, ctx = defaultCont
       fix: `download ${pin.url}, check its SHA-256 is ${pin.sha256} and unpack ${pin.member}; or ${alternatives(tool, spec)}`,
     });
   }
+  // Every temporary file lives inside binDir, on the same filesystem as the target, so the final
+  // rename is atomic and two installs racing each other never expose a half-written binary. An
+  // existing binDir can still be unwritable (left root-owned by a sudo run), so the temporary
+  // directory is created inside the same check.
+  let work;
   try {
     mkdirSync(ctx.binDir, { recursive: true });
+    work = mkdtempSync(join(ctx.binDir, '.tmp-'));
   } catch (error) {
-    return downloadBlocked(tool, spec, pin, 'bin-dir', `cannot create ${ctx.binDir} (${error.code ?? error.message})`);
+    return downloadBlocked(tool, spec, pin, 'bin-dir', `cannot write to ${ctx.binDir} (${error.code ?? error.message})`);
   }
-  // Every temporary file lives inside binDir, on the same filesystem as the target, so the final
-  // rename is atomic and two installs racing each other never expose a half-written binary.
-  const work = mkdtempSync(join(ctx.binDir, '.tmp-'));
   try {
     const archive = join(work, pin.asset);
     const fetched = await download(pin.url, archive, ctx);
