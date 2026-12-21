@@ -56,7 +56,9 @@ function stub(dir, name, version) {
 }
 
 // Builds an archive holding `member` (plus an AppleDouble-style junk file next to it, which a
-// whole-archive extract would also unpack). Returns { path, bytes, binary }.
+// whole-archive extract would also unpack). Returns { path, bytes, binary }. The top-level entries
+// are named explicitly rather than archived as `.`: that would store `./member`, which bsdtar
+// matches against `member` but GNU tar does not, and the real release archives carry no `./`.
 function makeArchive(kind, member, binaryContent) {
   const dir = scratch('arc');
   const src = join(dir, 'src');
@@ -65,7 +67,8 @@ function makeArchive(kind, member, binaryContent) {
   chmodSync(join(src, member), 0o644);
   writeFileSync(join(src, dirname(member), `._${basename(member)}`), 'junk');
   const out = join(dir, kind === 'zip' ? 'a.zip' : 'a.tar.gz');
-  const args = kind === 'zip' ? ['-a', '-cf', out, '-C', src, '.'] : ['-czf', out, '-C', src, '.'];
+  const entries = readdirSync(src);
+  const args = kind === 'zip' ? ['-a', '-cf', out, '-C', src, ...entries] : ['-czf', out, '-C', src, ...entries];
   execFileSync(HOST_TAR, args);
   return { path: out, bytes: readFileSync(out), binary: Buffer.from(binaryContent) };
 }
@@ -154,6 +157,18 @@ async function childEnsure(tool, ctx, options = {}) {
 }
 
 const message = (r) => approval.formatRefusal(r);
+
+// ─── Fixture: archives store members exactly as the real releases do ─────────
+
+{
+  // GNU tar (Linux CI) extracts a named member only when the stored name matches it exactly, so a
+  // fixture storing `./member` passes on bsdtar and fails on Linux. The real release archives store
+  // plain names (`minisign-linux/x86_64/minisign`), and so must the fixtures.
+  const probe = makeArchive('tar.gz', 'fixture-test/tool', 'fixture');
+  const names = execFileSync(HOST_TAR, ['-tzf', probe.path], { encoding: 'utf8' }).trim().split('\n');
+  check('FX-member-names', 'a built archive stores the member under its exact name, with no ./ prefix',
+    names.includes('fixture-test/tool') && !names.some((n) => n.startsWith('./')), names.join(', '));
+}
 
 // ─── R1: the pinned table ────────────────────────────────────────────────────
 
@@ -372,15 +387,22 @@ const message = (r) => approval.formatRefusal(r);
 
   const ctx = ctxFor(pinsFor('minisign', HOST, archive, { url: `${BASE}/r4/member.tar.gz` }));
   const installed = await tools.resolveTool('minisign', {}, ctx);
-  const bytes = readFileSync(installed.path);
-  bytes[0] ^= 1;
-  writeFileSync(installed.path, bytes);
-  const cached = await tools.resolveTool('minisign', {}, ctx);
-  check('R4-cache-tamper', 'a cached binary changed by one byte is a STOP naming the file and both hashes (Q3)',
-    !cached.ok && cached.kind === 'stop' && cached.reason === 'cached-binary-changed' && cached.subject === installed.path
-    && cached.expected === sha(archive.binary) && cached.actual === sha(bytes), JSON.stringify(cached));
-  const child = await childEnsure('minisign', ctx);
-  check('R4-cache-tamper-exit-3', 'ensureTool exits 3 for a changed cached binary', child.code === 3 && child.stderr.includes(installed.path));
+  // A failed install here is reported as these two checks failing, not as a crash that hides every
+  // later check.
+  if (installed.ok) {
+    const bytes = readFileSync(installed.path);
+    bytes[0] ^= 1;
+    writeFileSync(installed.path, bytes);
+    const cached = await tools.resolveTool('minisign', {}, ctx);
+    check('R4-cache-tamper', 'a cached binary changed by one byte is a STOP naming the file and both hashes (Q3)',
+      !cached.ok && cached.kind === 'stop' && cached.reason === 'cached-binary-changed' && cached.subject === installed.path
+      && cached.expected === sha(archive.binary) && cached.actual === sha(bytes), JSON.stringify(cached));
+    const child = await childEnsure('minisign', ctx);
+    check('R4-cache-tamper-exit-3', 'ensureTool exits 3 for a changed cached binary', child.code === 3 && child.stderr.includes(installed.path));
+  } else {
+    check('R4-cache-tamper', 'a cached binary changed by one byte is a STOP naming the file and both hashes (Q3)', false, `setup install failed: ${JSON.stringify(installed)}`);
+    check('R4-cache-tamper-exit-3', 'ensureTool exits 3 for a changed cached binary', false, 'setup install failed');
+  }
 }
 
 // ─── R5: unpack and install ──────────────────────────────────────────────────
