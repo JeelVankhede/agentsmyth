@@ -2,7 +2,7 @@
 slug: wp-r28c-tool-downloader
 version: 1
 artifact: ship
-status: blocked-for-user
+status: ready-for-next-phase
 created: 2026-12-22
 updated: 2026-12-22
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, RI1, RI2, RI3, RI4, RI5, RI6, RI7]
@@ -14,10 +14,10 @@ upstream:
   - workflow/artifacts/verify/wp-r28c-tool-downloader-v1.md
 orchestration:
   phase: ship
-  status: blocked-for-user
+  status: ready-for-next-phase
   next_phase: reflect
   blockers: []
-  user_checkpoint: ship-review
+  user_checkpoint: none
 ---
 
 # WP-R28c pinned tool downloader - Ship
@@ -120,7 +120,10 @@ none
 ## Checkpoint Approval
 
 - Checkpoint: ship-review (merge PR #78 into `release/2.0.0`).
-- Status: pending. To be recorded once the user responds.
+- Status: approved.
+- User response (2026-12-22, verbatim): "Run reflect first, commit it and then merge"
+- CI at approval: run https://github.com/JeelVankhede/agentsmyth/actions/runs/50875520213 passed on head `1e2c624`.
+- Order agreed: the Reflect artifact is committed on this branch, CI goes green on that commit, and then PR #78 is merged.
 
 ## Exit Gate
 
@@ -131,4 +134,4 @@ none
 
 ## Next Phase
 
-Reflect, on this branch, then the merge once the user approves.
+Reflect, on this branch, then the merge (approved).

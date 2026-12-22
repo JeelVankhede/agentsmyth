@@ -301,3 +301,16 @@ items:
     status: open
     first_seen_run: wp-r28a-approval-library-v1
     manifest_ids: [RI5]
+  - id: OI-125
+    source: follow-up
+    owner: maintainer
+    next_action: "Run `npm run tools:test` natively on Windows and macOS in CI (a windows-latest / macos-latest job beside ubuntu-latest). Today the Windows paths of bin/tools.mjs (System32 tar.exe reading .zip, PATHEXT lookup, the rename-race fallback) are proven only with a stubbed platform, and the bsdtar .zip install check prints [SKIP] on the Linux runner."
+    status: open
+    first_seen_run: wp-r28c-tool-downloader-v1
+    manifest_ids: [RI3, R5]
+  - id: OI-126
+    source: follow-up
+    owner: workflow owner
+    next_action: "Make check-manifest-coverage expand manifest-ID ranges such as `R1–R7` in a task artifact's Changed Files, or reject them with a message naming the range. Today it silently treats each ID in the range as untouched, so `validate` fails with one issue per ID and no hint at the cause (seen in WP-R28c Review)."
+    status: open
+    first_seen_run: wp-r28c-tool-downloader-v1
