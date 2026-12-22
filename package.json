@@ -59,6 +59,8 @@
     "approval-lib:test": "node test/run-approval-lib-tests.mjs",
     "tools:test": "node test/run-tools-tests.mjs",
     "tools:mutation": "node test/mutate-tools.mjs",
+    "approver:test": "node test/run-approver-tests.mjs",
+    "approver:mutation": "node test/mutate-approver.mjs",
     "capture:gate": "node scripts/capture-gate-refusal.mjs",
     "site:dev": "vitepress dev site",
     "site:build": "vitepress build site",
