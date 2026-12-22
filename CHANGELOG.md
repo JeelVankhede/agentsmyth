@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SHA-256 values pinned in agentsmyth, and honours `HTTPS_PROXY` and `NO_PROXY`. A hash mismatch
   stops with the tamper message; any other failure gives the download URL, the expected SHA-256 and
   both alternatives.
+- `agentsmyth approver init` creates or reuses your approver key and commits the repo's trust root.
+  - The key is a passphrase-protected minisign 2.x key pair in `~/.agentsmyth/keys/<key id>.key`
+    (owner-only), reused across repos and never inside a repo. Unencrypted keys, keys with an
+    empty passphrase, and Ed25519 keys are refused.
+  - minisign prompts for the passphrase itself; agentsmyth never sees it. The command refuses to
+    run without an interactive terminal.
+  - You type the key id back to confirm. The command then writes `workflow/approvers.yaml`, signs
+    it as `workflow/approvers.yaml.minisig2`, and commits only those two files. It never pushes.
+  - 2.0.0 supports one approver per repo: a repo that already trusts a different key is refused.
 
 ## [1.1.1] - 2026-10-12
 

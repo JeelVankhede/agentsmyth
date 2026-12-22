@@ -1,0 +1,8 @@
+# Trusted approver keys for this repo. Written by `agentsmyth approver init` and signed by
+# workflow/approvers.yaml.minisig2. A change is accepted only if a key listed before it signs it.
+version: 1
+approvers:
+  - name: "Fixture Approver"
+    key_id: 54D4DD496680D641
+    public_key: U0xB1oBmSd3UVK1/kyY+lbW4s9PrndMauHEZmhimESVJ1Iuqpn7zZ6Ek
+    added: 2026-12-22

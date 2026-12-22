@@ -314,3 +314,17 @@ items:
     next_action: "Make check-manifest-coverage expand manifest-ID ranges such as `R1–R7` in a task artifact's Changed Files, or reject them with a message naming the range. Today it silently treats each ID in the range as untouched, so `validate` fails with one issue per ID and no hint at the cause (seen in WP-R28c Review)."
     status: open
     first_seen_run: wp-r28c-tool-downloader-v1
+  - id: OI-127
+    source: follow-up
+    owner: maintainer
+    next_action: "Support `agentsmyth approver init` in polyrepo-member repos, where the shared workflow/ lives outside any single git repo (repository.workspace_root). Today init takes its root from `git rev-parse --show-toplevel` and refuses with BLOCKED naming `agentsmyth init`, because workflow/config/repo-profile.yaml is not there. Decide where the trust root is committed for a polyrepo workspace before WP-R28e reads it."
+    status: open
+    first_seen_run: wp-r28d-approver-init-v1
+    manifest_ids: [R9]
+  - id: OI-128
+    source: follow-up
+    owner: maintainer
+    next_action: "Run `agentsmyth approver init` natively on Windows: ACLs on %USERPROFILE%\\.agentsmyth\\keys, Ctrl-C delivery to minisign.exe and git while Node ignores SIGINT, and minisign.exe from the pinned win64 zip. `npm run approver:test` skips on Windows (POSIX double and shell shim), so Windows paths are proven only with a stubbed platform. Pairs with OI-125 (Windows CI)."
+    status: open
+    first_seen_run: wp-r28d-approver-init-v1
+    manifest_ids: [RI7]

@@ -58,6 +58,8 @@ if (!command || command === 'help') {
   console.log('  prepare  Install/refresh the global lifecycle definitions (~/.agentsmyth/)');
   console.log('  check    Run the lifecycle phase gate validator');
   console.log('  doctor   Diagnose agentsmyth installation (not yet implemented)');
+  console.log('  approver init  Create or reuse your approver key and commit this repo\'s trust root');
+  console.log('                 (run it yourself, in your own terminal; see "agentsmyth approver --help")');
   console.log('');
   console.log('Flags:');
   console.log('  upgrade --dry-run   Show what an upgrade would change; write nothing');
@@ -65,6 +67,13 @@ if (!command || command === 'help') {
   console.log('                      without upgrading. Run by the setup skill as its final');
   console.log('                      step, and by hand after resolving a reconcile item.');
   process.exit(0);
+}
+
+// ─── approver ───────────────────────────────────────────────────────────────
+// Human-only (WP-R28d): the module refuses without a terminal before it reads anything.
+if (command === 'approver') {
+  const { main } = await import('./approver.mjs');
+  await main(process.argv.slice(3));
 }
 
 // ─── check ─────────────────────────────────────────────────────────────────

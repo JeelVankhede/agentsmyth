@@ -1,0 +1,119 @@
+#!/usr/bin/expect -f
+# Live run of `agentsmyth approver init` with the REAL minisign 2.x, under a pseudo-terminal, so the
+# command sees a TTY exactly as it does for a human. Manual (WP-R28d RI9): not wired into CI, which
+# has no minisign. The transcript is the evidence; record it in the verify artifact.
+#
+# Usage: expect test/fixtures/approver/live-pty.exp <path to minisign 2.x> [<scratch dir>]
+#
+# Uses a fresh HOME and git config under the scratch dir, never your own. Steps:
+#   1. repo A: create a key, then type the key id back wrongly   -> exit 1, nothing written
+#   2. repo A: Ctrl-C at the type-back prompt                     -> exit 130, nothing written
+#   3. repo A: Ctrl-C at minisign's signing passphrase            -> exit 130, repo left clean
+#   4. repo A: reuse the key, type it back, sign, commit          -> exit 0, trust-root commit
+#   5. repo B: same HOME, reuse the key                           -> exit 0, no new key file
+#   6. repo A: run again                                          -> exit 0, "already set up"
+# Then it verifies both committed signatures with the Node verifier.
+
+set timeout 120
+if {[llength $argv] < 1} { puts "usage: live-pty.exp <minisign 2.x> \[scratch dir\]"; exit 2 }
+set minisign [lindex $argv 0]
+set repo_root [file normalize [file join [file dirname [info script]] .. .. ..]]
+set cli [file join $repo_root bin agentsmyth.mjs]
+set base [expr {[llength $argv] > 1 ? [file normalize [lindex $argv 1]] : [exec mktemp -d]}]
+set pass "live-run-passphrase"
+
+set env(HOME) [file join $base home]
+set env(GIT_CONFIG_GLOBAL) [file join $base gitconfig]
+set env(GIT_CONFIG_NOSYSTEM) 1
+file mkdir $env(HOME)
+set fh [open $env(GIT_CONFIG_GLOBAL) w]
+puts $fh "\[user\]\n\tname = Live Run\n\temail = live@example.com\n\[init\]\n\tdefaultBranch = main\n\[commit\]\n\tgpgsign = false"
+close $fh
+
+proc make_repo {dir} {
+  file mkdir [file join $dir workflow config]
+  set f [open [file join $dir workflow config repo-profile.yaml] w]
+  puts $f "repository:\n  default_branch: main"
+  close $f
+  exec git -C $dir init -q
+  exec git -C $dir add -A
+  exec git -C $dir commit -q -m base
+}
+
+proc finish {label want} {
+  expect eof
+  set status [lindex [wait] 3]
+  puts "\n=== $label: exit $status (expected $want)"
+  if {$status != $want} { puts "=== LIVE RUN FAILED"; exit 1 }
+}
+
+set repoA [file join $base repoA]
+set repoB [file join $base repoB]
+make_repo $repoA
+make_repo $repoB
+
+puts "=== step 1: create a key, wrong type-back"
+cd $repoA
+spawn node $cli approver init --minisign-path $minisign
+expect "Password: "                  { send "$pass\r" }
+expect "Password (one more time): "  { send "$pass\r" }
+expect -re {key id is ([0-9A-F]{16})\.}
+set keyid $expect_out(1,string)
+expect "Type it back to confirm: "   { send "0000000000000000\r" }
+expect "Nothing was written to this repository."
+finish "step 1" 1
+
+puts "=== step 2: Ctrl-C at the type-back prompt"
+spawn node $cli approver init --minisign-path $minisign
+expect "Using your existing key $keyid"
+expect "Type it back to confirm: "   { send "\003" }
+expect "Interrupted. Nothing was written to this repository."
+finish "step 2" 130
+
+puts "=== step 3: Ctrl-C at minisign's signing passphrase"
+spawn node $cli approver init --minisign-path $minisign
+expect "Type it back to confirm: "   { send "$keyid\r" }
+expect -re {Password \([^)]*\): }    { send "\003" }
+expect "Interrupted."
+finish "step 3" 130
+set dirty [exec git -C $repoA status --porcelain]
+puts "=== git status after step 3: '$dirty'"
+if {$dirty ne ""} { puts "=== LIVE RUN FAILED: repo not clean"; exit 1 }
+
+puts "=== step 4: reuse the key, type it back, sign, commit"
+spawn node $cli approver init --minisign-path $minisign
+expect "Type it back to confirm: "   { send "$keyid\r" }
+expect -re {Password \([^)]*\): }    { send "$pass\r" }
+expect "This repo now trusts key $keyid."
+finish "step 4" 0
+
+puts "=== step 5: second repo, same machine"
+cd $repoB
+spawn node $cli approver init --minisign-path $minisign
+expect "Type it back to confirm: "   { send [string tolower $keyid]\r }
+expect -re {Password \([^)]*\): }    { send "$pass\r" }
+expect "This repo now trusts key $keyid."
+finish "step 5" 0
+
+puts "=== step 6: repo A again"
+cd $repoA
+spawn node $cli approver init --minisign-path $minisign
+expect "already set up"
+finish "step 6" 0
+
+puts "\n=== key directory:"
+puts [exec ls -l [file join $env(HOME) .agentsmyth keys]]
+foreach repo [list $repoA $repoB] {
+  puts "\n=== [file tail $repo]: [exec git -C $repo log --format=%s -1]"
+  puts [exec git -C $repo show --name-only --format= HEAD]
+  puts [exec node --input-type=module -e "
+    import { verify, parseApprovers, parseApproversRecord } from '[file join $repo_root src workflow validators approval.mjs]';
+    import { readFileSync as r } from 'node:fs';
+    const list = r('$repo/workflow/approvers.yaml');
+    const a = parseApprovers(list);
+    const v = verify(a.approvers\[0\].public_key, list, r('$repo/workflow/approvers.yaml.minisig2'));
+    console.log('verify:', v.ok, v.keyId, 'record:', parseApproversRecord(v.trustedComment).ok);
+    if (!v.ok) process.exit(1);
+  "]
+}
+puts "\n=== LIVE RUN PASSED (scratch: $base)"
