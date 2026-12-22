@@ -18,7 +18,7 @@
 //                 string "minisign".
 // Ed25519 minisign files (`Ed`, `ED`) are refused as `unsupported-algorithm`: a tool-version
 // problem, never tampering.
-import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { createHash, createPublicKey, scryptSync, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 
 export const SIGNATURE_SUFFIX = '.minisig2';
@@ -400,4 +400,245 @@ export function parseRecord(line) {
   const problem = validateRecord(record);
   if (problem) return fail('invalid-record', problem);
   return { ok: true, record };
+}
+
+// ─── Trust root: workflow/approvers.yaml ─────────────────────────────────────
+//
+// Written by `agentsmyth approver init` and read by every gate that checks a signature, so both
+// sides use the code below. Line-based on purpose, like canonicalBytes: the trust root must not depend on
+// parseYaml, whose behaviour could change in a later release. The shape is fixed: comment lines,
+// then exactly these keys in this order, with one approver (2.0.0 supports one per repo).
+
+export const APPROVERS_FILE = 'workflow/approvers.yaml';
+export const APPROVERS_VERSION = 1;
+export const APPROVERS_RECORD_KIND = 'approvers';
+const KEY_ID_RE = /^[0-9A-F]{16}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const NAME_MAX_CHARS = 200;
+const APPROVERS_HEADER = [
+  '# Trusted approver keys for this repo. Written by `agentsmyth approver init` and signed by',
+  '# workflow/approvers.yaml.minisig2. A change is accepted only if a key listed before it signs it.',
+];
+
+// A name is one printable line. U+2028/U+2029 are YAML line breaks, and a lone surrogate cannot be
+// written as UTF-8, so both are refused along with control characters.
+export function approverNameProblem(name) {
+  if (typeof name !== 'string' || name.trim() === '') return 'name must be a non-empty string';
+  if (name !== name.trim()) return 'name must not start or end with whitespace';
+  if (name.length > NAME_MAX_CHARS) return `name is longer than ${NAME_MAX_CHARS} characters`;
+  if (!isPrintable(name) || name.includes('\t') || /[\u2028\u2029]/.test(name)) return 'name must be a single line of printable text';
+  if (!name.isWellFormed()) return 'name contains an unpaired surrogate';
+  return null;
+}
+
+function approverEntryProblem(entry) {
+  if (!entry || typeof entry !== 'object') return 'approver entry must be an object';
+  const nameProblem = approverNameProblem(entry.name);
+  if (nameProblem) return nameProblem;
+  if (!KEY_ID_RE.test(entry.key_id ?? '')) return 'key_id must be 16 upper-case hex characters';
+  const pk = parsePublicKey(entry.public_key ?? '');
+  if (!pk.ok) return `public_key: ${pk.detail}`;
+  if (pk.keyId !== entry.key_id) return `public_key has key id ${pk.keyId}, not ${entry.key_id}`;
+  if (!DATE_RE.test(entry.added ?? '')) return 'added must be a YYYY-MM-DD date';
+  return null;
+}
+
+// The exact text init writes: LF line endings, a trailing newline.
+export function serializeApprovers(entry) {
+  const problem = approverEntryProblem(entry);
+  if (problem) return fail('malformed-approvers', problem);
+  const lines = [
+    ...APPROVERS_HEADER,
+    `version: ${APPROVERS_VERSION}`,
+    'approvers:',
+    `  - name: ${JSON.stringify(entry.name)}`,
+    `    key_id: ${entry.key_id}`,
+    `    public_key: ${entry.public_key}`,
+    `    added: ${entry.added}`,
+  ];
+  return { ok: true, text: `${lines.join('\n')}\n` };
+}
+
+const APPROVER_LINES = [
+  ['name', /^ {2}- name: (".*")$/],
+  ['key_id', /^ {4}key_id: (\S+)$/],
+  ['public_key', /^ {4}public_key: (\S+)$/],
+  ['added', /^ {4}added: (\S+)$/],
+];
+
+// Accepts CRLF as well as LF, so a Windows checkout parses the same. Whether the signature covers
+// those bytes is the verifier's concern, not this parser's.
+export function parseApprovers(input) {
+  const text = toText(input);
+  if (text === null) return fail('malformed-approvers', 'not a string or valid UTF-8 bytes');
+  const lines = splitLines(text);
+  let i = 0;
+  while (i < lines.length && (lines[i] === '' || lines[i].startsWith('#'))) i += 1;
+  if (lines[i] !== `version: ${APPROVERS_VERSION}`) {
+    return fail('malformed-approvers', `line ${i + 1}: expected "version: ${APPROVERS_VERSION}"`);
+  }
+  i += 1;
+  if (lines[i] !== 'approvers:') return fail('malformed-approvers', `line ${i + 1}: expected "approvers:"`);
+  i += 1;
+  const entry = {};
+  for (const [field, re] of APPROVER_LINES) {
+    const match = re.exec(lines[i] ?? '');
+    if (!match) return fail('malformed-approvers', `line ${i + 1}: expected the approver's ${field}`);
+    if (field === 'name') {
+      try { entry.name = JSON.parse(match[1]); } catch { return fail('malformed-approvers', `line ${i + 1}: name is not a quoted string`); }
+    } else {
+      entry[field] = match[1];
+    }
+    i += 1;
+  }
+  const rest = lines.slice(i);
+  if (rest.some((l) => l.startsWith('  - '))) {
+    return fail('malformed-approvers', 'more than one approver; 2.0.0 supports one approver per repo');
+  }
+  if (rest.some((l) => l.trim() !== '')) return fail('malformed-approvers', `line ${i + 1}: unexpected content after the approver`);
+  const problem = approverEntryProblem(entry);
+  if (problem) return fail('malformed-approvers', problem);
+  return { ok: true, version: APPROVERS_VERSION, approvers: [entry] };
+}
+
+// The trusted comment of workflow/approvers.yaml.minisig2. `kind` keeps it from ever being read as
+// an artifact verdict, and the verdict record's validator rejects it (unknown and missing fields).
+const APPROVERS_RECORD_FIELDS = ['version', 'kind', 'file', 'sha256', 'signed_at', 'key_id'];
+
+function approversRecordProblem(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return 'record must be an object';
+  for (const field of APPROVERS_RECORD_FIELDS) {
+    if (!(field in record)) return `missing field ${field}`;
+  }
+  const extra = Object.keys(record).filter((k) => !APPROVERS_RECORD_FIELDS.includes(k));
+  if (extra.length) return `unknown field(s) ${extra.join(', ')}`;
+  if (record.version !== RECORD_VERSION) return `unsupported record version ${JSON.stringify(record.version)}`;
+  if (record.kind !== APPROVERS_RECORD_KIND) return `kind must be ${JSON.stringify(APPROVERS_RECORD_KIND)}`;
+  if (record.file !== APPROVERS_FILE) return `file must be ${JSON.stringify(APPROVERS_FILE)}`;
+  if (!SHA256_RE.test(record.sha256)) return 'sha256 must be 64 lower-case hex characters';
+  if (typeof record.signed_at !== 'string' || !TIMESTAMP_RE.test(record.signed_at)) return 'signed_at must be YYYY-MM-DDTHH:MM:SSZ';
+  if (typeof record.key_id !== 'string' || !KEY_ID_RE.test(record.key_id)) return 'key_id must be 16 upper-case hex characters';
+  return null;
+}
+
+export function serializeApproversRecord(record) {
+  const problem = approversRecordProblem(record);
+  if (problem) return fail('invalid-record', problem);
+  const ordered = {};
+  for (const field of APPROVERS_RECORD_FIELDS) ordered[field] = record[field];
+  return { ok: true, line: JSON.stringify(ordered) };
+}
+
+export function parseApproversRecord(line) {
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return fail('invalid-record', 'trusted comment is not a JSON record');
+  }
+  const problem = approversRecordProblem(record);
+  if (problem) return fail('invalid-record', problem);
+  return { ok: true, record };
+}
+
+// ─── minisign secret keys ────────────────────────────────────────────────────
+//
+// Layout (minisign 2.0.1 src/minisign.h, SeckeyStruct), base64 on the second line of the file:
+//   sig_alg[2] kdf_alg[2] chk_alg[2] kdf_salt[32] kdf_opslimit_le[8] kdf_memlimit_le[8]
+//   keynum_sk = keynum[8] sk[64] chk[32]   (XOR-encrypted with the scrypt stream when kdf_alg = "Sc")
+// The key id sits inside keynum_sk, so it cannot be read without the passphrase; the `.pub` beside
+// the key is where it comes from.
+
+const KDF_SCRYPT = 'Sc';
+const KDF_NONE = '\0\0';
+const CHK_BLAKE2B = 'B2';
+const SALT_BYTES = 32;
+const SECRET_KEY_BYTES = 64;
+const KEYNUM_SK_BYTES = KEY_ID_BYTES + SECRET_KEY_BYTES + 32;
+const SECRET_KEY_FILE_BYTES = 2 + 2 + 2 + SALT_BYTES + 8 + 8 + KEYNUM_SK_BYTES;
+// minisign writes its SENSITIVE limits, halving them only on a machine short of memory, so nothing
+// it writes exceeds these. A key claiming more is refused before any work is done.
+export const KDF_OPSLIMIT_MAX = 33554432n;
+export const KDF_MEMLIMIT_MAX = 1073741824n;
+const KDF_MEMLIMIT_MIN = 1024n;
+
+export function inspectSecretKey(input) {
+  const text = toText(input);
+  if (text === null) return fail('malformed-secret-key', 'not a string or valid UTF-8 bytes');
+  const lines = splitLines(text.trim());
+  if (lines.length !== 2 || !lines[0].startsWith(UNTRUSTED_PREFIX)) {
+    return fail('malformed-secret-key', 'expected an "untrusted comment:" line and a base64 key line');
+  }
+  const bytes = decodeBase64(lines[1].trim());
+  if (!bytes || bytes.length < 2) return fail('malformed-secret-key', 'key line is not valid base64');
+  const alg = bytes.subarray(0, 2).toString('latin1');
+  if (alg !== ALG_SLHDSA) return algorithmFailure(alg);
+  if (bytes.length !== SECRET_KEY_FILE_BYTES) {
+    return fail('malformed-secret-key', `expected ${SECRET_KEY_FILE_BYTES} decoded bytes, got ${bytes.length}`);
+  }
+  const kdf = bytes.subarray(2, 4).toString('latin1');
+  if (kdf !== KDF_SCRYPT && kdf !== KDF_NONE) return fail('malformed-secret-key', `unknown key derivation ${JSON.stringify(kdf)}`);
+  if (bytes.subarray(4, 6).toString('latin1') !== CHK_BLAKE2B) return fail('malformed-secret-key', 'unknown checksum algorithm');
+  return {
+    ok: true,
+    algorithm: alg,
+    encrypted: kdf === KDF_SCRYPT,
+    salt: Buffer.from(bytes.subarray(6, 6 + SALT_BYTES)),
+    opslimit: bytes.readBigUInt64LE(6 + SALT_BYTES),
+    memlimit: bytes.readBigUInt64LE(6 + SALT_BYTES + 8),
+    sealed: Buffer.from(bytes.subarray(6 + SALT_BYTES + 16)),
+  };
+}
+
+// libsodium's pickparams() for crypto_pwhash_scryptsalsa208sha256, which minisign uses to turn the
+// stored limits into scrypt's N, r and p.
+export function scryptParams(opslimit, memlimit) {
+  const ops = opslimit < 32768n ? 32768n : opslimit;
+  const r = 8n;
+  let log2N = 1n;
+  let p;
+  if (ops < memlimit / 32n) {
+    p = 1n;
+    const maxN = ops / (r * 4n);
+    while (log2N < 63n && (1n << log2N) <= maxN / 2n) log2N += 1n;
+  } else {
+    const maxN = memlimit / (r * 128n);
+    while (log2N < 63n && (1n << log2N) <= maxN / 2n) log2N += 1n;
+    let maxrp = (ops / 4n) / (1n << log2N);
+    if (maxrp > 0x3fffffffn) maxrp = 0x3fffffffn;
+    p = maxrp / r;
+  }
+  return { N: Number(1n << log2N), r: Number(r), p: Number(p) };
+}
+
+// True when the key opens with an empty passphrase. minisign 2.0.1 accepts an empty line as a
+// passphrase and still marks the key encrypted, so the header alone cannot tell; such a key lets
+// anyone with shell access sign by piping an empty line. Decrypts with "" and checks the result
+// reproduces the `.pub`'s key id and public key (an SLH-DSA secret key ends with its public key).
+// minisign's own checksum is not used: it is BLAKE2b-256, which Node's crypto does not offer.
+// Costs what minisign's KDF costs: about 1 GiB of memory for a second or two at its default limits.
+export function secretKeyHasEmptyPassphrase(secretKeyInput, publicKeyInput) {
+  const sk = inspectSecretKey(secretKeyInput);
+  if (!sk.ok) return sk;
+  if (!sk.encrypted) return fail('unencrypted', 'the secret key is not encrypted');
+  const pk = parsePublicKey(publicKeyInput);
+  if (!pk.ok) return pk;
+  if (sk.opslimit > KDF_OPSLIMIT_MAX || sk.memlimit > KDF_MEMLIMIT_MAX || sk.memlimit < KDF_MEMLIMIT_MIN) {
+    return fail('unsupported-kdf-params', `opslimit ${sk.opslimit} / memlimit ${sk.memlimit} are outside what minisign writes`);
+  }
+  const { N, r, p } = scryptParams(sk.opslimit, sk.memlimit);
+  let stream;
+  try {
+    stream = scryptSync('', sk.salt, KEYNUM_SK_BYTES, { N, r, p, maxmem: 2 * 128 * N * r * p });
+  } catch (error) {
+    return fail('kdf-failed', `scrypt N=${N} r=${r} p=${p} failed: ${error.message}`);
+  }
+  const keynumSk = Buffer.alloc(KEYNUM_SK_BYTES);
+  for (let i = 0; i < KEYNUM_SK_BYTES; i += 1) keynumSk[i] = sk.sealed[i] ^ stream[i];
+  const keyIdMatches = keyIdHex(keynumSk.subarray(0, KEY_ID_BYTES)) === pk.keyId;
+  const publicKeyMatches = keynumSk
+    .subarray(KEY_ID_BYTES + SECRET_KEY_BYTES - PUBLIC_KEY_BYTES, KEY_ID_BYTES + SECRET_KEY_BYTES)
+    .equals(pk.publicKey);
+  return { ok: true, empty: keyIdMatches && publicKeyMatches };
 }

@@ -352,6 +352,118 @@ _setRuntimeProbe(() => { throw new Error('no'); }); assertRuntime();`;
     /The `orchestration:` frontmatter block of a signed artifact is outside the signature/.test(rules));
 }
 
+
+// ─── WP-R28d: trust-root formats and secret-key inspection ───────────────────
+// Keys under test/fixtures/approver/real/ were made by the official minisign 2.0.1 binary; see that
+// README. IDs carry the WP-R28d manifest ID they defend, prefixed `D-` to keep them apart from
+// WP-R28a's own.
+{
+  const REAL = join(__dirname, 'fixtures/approver/real');
+  const real = (name) => readFileSync(join(REAL, name));
+  const pubLine = (name) => real(name).toString('utf8').split('\n')[1].trim();
+  const realKeyId = (name) => real(name).toString('utf8').split('\n')[0].trim().split(' ').pop();
+  const entry = { name: 'Ada Lovelace', key_id: realKeyId('pass.pub'), public_key: pubLine('pass.pub'), added: '2026-12-22' };
+
+  const out = lib.serializeApprovers(entry);
+  check('D-RI11-approvers-serialize', 'serializeApprovers writes the fixed shape with LF endings',
+    out.ok && out.text.endsWith('\n') && !out.text.includes('\r')
+      && out.text.includes('\nversion: 1\napprovers:\n  - name: "Ada Lovelace"\n')
+      && out.text.includes(`\n    key_id: ${entry.key_id}\n    public_key: ${entry.public_key}\n    added: 2026-12-22\n`),
+    JSON.stringify(out));
+  const back = out.ok && lib.parseApprovers(out.text);
+  check('D-RI11-approvers-roundtrip', 'parseApprovers reads back exactly what serializeApprovers wrote',
+    back && back.ok && back.approvers.length === 1 && JSON.stringify(back.approvers[0]) === JSON.stringify(entry), JSON.stringify(back));
+  check('D-RI11-approvers-crlf', 'parseApprovers accepts the same file with CRLF endings',
+    out.ok && lib.parseApprovers(out.text.replace(/\n/g, '\r\n')).ok);
+  const quoted = lib.serializeApprovers({ ...entry, name: 'O"Brien \\ Ünïcode' });
+  check('D-RI11-approvers-name-escapes', 'a name with quotes, backslashes and non-ASCII round-trips',
+    quoted.ok && lib.parseApprovers(quoted.text).approvers?.[0].name === 'O"Brien \\ Ünïcode');
+
+  const bad = (label, text, needle) => {
+    const r = lib.parseApprovers(text);
+    check(`D-RI11-approvers-rejects-${label}`, `parseApprovers refuses ${label}`,
+      !r.ok && r.reason === 'malformed-approvers' && (!needle || r.detail.includes(needle)), JSON.stringify(r));
+  };
+  const good = out.ok ? out.text : '';
+  bad('wrong-version', good.replace('version: 1', 'version: 2'), 'version');
+  bad('missing-approvers-key', good.replace('approvers:\n', ''), 'approvers');
+  bad('reordered-fields', good.replace(/( {4}key_id: .*\n)( {4}public_key: .*\n)/, '$2$1'), 'key_id');
+  bad('second-approver', `${good}  - name: "Eve"\n`, 'one approver');
+  bad('trailing-content', `${good}extra: true\n`, 'unexpected content');
+  bad('unquoted-name', good.replace('name: "Ada Lovelace"', 'name: Ada'), 'name');
+  bad('key-id-mismatch', good.replace(`key_id: ${entry.key_id}`, 'key_id: 0000000000000000'), 'key id');
+  bad('ed25519-public-key', good.replace(entry.public_key, pubLine('ed25519.pub')), 'Ed25519');
+  bad('bad-date', good.replace('added: 2026-12-22', 'added: 22/12/2026'), 'added');
+  bad('control-char-name', good.replace('"Ada Lovelace"', '"Ada\\nLovelace"'), 'single line');
+
+  for (const [label, name] of [['empty', ''], ['newline', 'Ada\nL'], ['tab', 'Ada\tL'], ['line-separator', 'Ada\u2028L'],
+    ['padded', ' Ada '], ['lone-surrogate', 'Ada\ud800'], ['too-long', 'x'.repeat(201)]]) {
+    check(`D-R7-name-refused-${label}`, `approverNameProblem refuses a ${label} name`, lib.approverNameProblem(name) !== null);
+  }
+  check('D-R7-name-accepted', 'approverNameProblem accepts an ordinary name', lib.approverNameProblem('Jeel Vankhede') === null);
+
+  const rec = { version: 1, kind: 'approvers', file: 'workflow/approvers.yaml',
+    sha256: 'a'.repeat(64), signed_at: '2026-12-22T10:00:00Z', key_id: entry.key_id };
+  const line = lib.serializeApproversRecord(rec);
+  check('D-RI11-record-roundtrip', 'the approvers record serialises in fixed order and parses back',
+    line.ok && line.line.startsWith('{"version":1,"kind":"approvers","file":"workflow/approvers.yaml"')
+      && JSON.stringify(lib.parseApproversRecord(line.line).record) === JSON.stringify(rec), JSON.stringify(line));
+  check('D-RI11-record-not-a-verdict', 'the verdict-record parser refuses an approvers record',
+    line.ok && !lib.parseRecord(line.line).ok);
+  const verdict = lib.serializeRecord({ version: 1, verdict: 'approve', checkpoint: 'brief-review', wp: 'WP-X',
+    artifact: 'a.md', artifact_sha256: 'b'.repeat(64), council_sha256: null, signed_at: '2026-12-22T10:00:00Z',
+    key_id: entry.key_id, note: '' });
+  check('D-RI11-verdict-not-a-record', 'the approvers-record parser refuses an artifact verdict',
+    verdict.ok && !lib.parseApproversRecord(verdict.line).ok);
+  for (const [label, patch] of [['kind', { kind: 'approve' }], ['file', { file: 'approvers.yaml' }], ['sha256', { sha256: 'A'.repeat(64) }],
+    ['signed_at', { signed_at: '2026-12-22' }], ['key_id', { key_id: 'abc' }], ['version', { version: 2 }], ['extra-field', { note: '' }]]) {
+    check(`D-RI11-record-rejects-${label}`, `serializeApproversRecord refuses a bad ${label}`, !lib.serializeApproversRecord({ ...rec, ...patch }).ok);
+  }
+
+  const inspect = (name) => lib.inspectSecretKey(real(name));
+  const pass = inspect('pass.key');
+  check('D-R5-inspect-encrypted', 'a passphrase-protected 2.0.1 key reads as SL, encrypted, at minisign\'s SENSITIVE limits',
+    pass.ok && pass.algorithm === 'SL' && pass.encrypted === true && pass.opslimit === lib.KDF_OPSLIMIT_MAX
+      && pass.memlimit === lib.KDF_MEMLIMIT_MAX && pass.salt.length === 32 && pass.sealed.length === 104, `${pass.reason ?? ''} ${pass.opslimit} ${pass.memlimit}`);
+  const nopass = inspect('nopass.key');
+  check('D-R5-inspect-unencrypted', 'a -W key reads as not encrypted', nopass.ok && nopass.encrypted === false);
+  const ed = inspect('ed25519.key');
+  check('D-R5-inspect-ed25519', 'an Ed25519 secret key is unsupported-algorithm', !ed.ok && ed.reason === 'unsupported-algorithm');
+  const pubAsKey = lib.inspectSecretKey(real('pass.pub'));
+  check('D-R5-inspect-public-key-refused', 'a public key file is not accepted as a secret key', !pubAsKey.ok);
+  const tamperedKdf = (() => {
+    const [c, b64] = real('pass.key').toString('utf8').trim().split('\n');
+    const bytes = Buffer.from(b64, 'base64'); bytes.write('Xx', 2, 'latin1');
+    return lib.inspectSecretKey(`${c}\n${bytes.toString('base64')}\n`);
+  })();
+  check('D-R5-inspect-unknown-kdf', 'an unknown KDF tag is malformed', !tamperedKdf.ok && tamperedKdf.reason === 'malformed-secret-key');
+
+  check('D-R5-scrypt-params', 'scryptParams maps minisign\'s SENSITIVE limits to N=2^20, r=8, p=1',
+    JSON.stringify(lib.scryptParams(lib.KDF_OPSLIMIT_MAX, lib.KDF_MEMLIMIT_MAX)) === JSON.stringify({ N: 1048576, r: 8, p: 1 }));
+  const emptyReal = lib.secretKeyHasEmptyPassphrase(real('empty.key'), real('empty.pub'));
+  check('D-R5-empty-detected', 'a real 2.0.1 key with an empty passphrase is detected', emptyReal.ok && emptyReal.empty === true, JSON.stringify(emptyReal));
+  const passReal = lib.secretKeyHasEmptyPassphrase(real('pass.key'), real('pass.pub'));
+  check('D-R5-passphrase-not-empty', 'a real 2.0.1 key with a passphrase is not reported empty', passReal.ok && passReal.empty === false, JSON.stringify(passReal));
+  const wrongPub = lib.secretKeyHasEmptyPassphrase(real('empty.key'), real('pass.pub'));
+  check('D-R5-empty-needs-matching-pub', 'an empty-passphrase key checked against another key\'s .pub is not reported empty',
+    wrongPub.ok && wrongPub.empty === false, JSON.stringify(wrongPub));
+  const unenc = lib.secretKeyHasEmptyPassphrase(real('nopass.key'), real('nopass.pub'));
+  check('D-R5-empty-check-unencrypted', 'the empty check refuses an unencrypted key as unencrypted', !unenc.ok && unenc.reason === 'unencrypted');
+  const huge = (() => {
+    const [c, b64] = real('pass.key').toString('utf8').trim().split('\n');
+    const bytes = Buffer.from(b64, 'base64'); bytes.writeBigUInt64LE(lib.KDF_MEMLIMIT_MAX * 2n, 46);
+    return lib.secretKeyHasEmptyPassphrase(`${c}\n${bytes.toString('base64')}\n`, real('pass.pub'));
+  })();
+  check('D-R5-kdf-params-capped', 'a key claiming more memory than minisign ever writes is refused without running scrypt',
+    !huge.ok && huge.reason === 'unsupported-kdf-params', JSON.stringify(huge));
+  const tiny = (() => {
+    const [c, b64] = real('pass.key').toString('utf8').trim().split('\n');
+    const bytes = Buffer.from(b64, 'base64'); bytes.writeBigUInt64LE(512n, 46);
+    return lib.secretKeyHasEmptyPassphrase(`${c}\n${bytes.toString('base64')}\n`, real('pass.pub'));
+  })();
+  check('D-R5-kdf-memlimit-floor', 'a memlimit under 1024 is refused, as minisign refuses it', !tiny.ok && tiny.reason === 'unsupported-kdf-params');
+}
+
 for (const dir of cleanup) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
 }
