@@ -8,8 +8,8 @@
 //
 // The core, approverInit(), returns a result and never exits; main() turns it into output and an
 // exit code (STOP 3 and BLOCKED 2 through approval.mjs's refuse(), 1 for a usage error or a wrong
-// type-back). `ctx` defaults to the real process; the suite passes its own. No flag or environment
-// variable reaches it. Importing this module does nothing.
+// type-back, 130 when the human interrupts). `ctx` defaults to the real process; the suite passes
+// its own. No flag or environment variable reaches it. Importing this module does nothing.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -80,9 +80,18 @@ export function parseArgs(argv) {
 
 // ─── Context ─────────────────────────────────────────────────────────────────
 
+// Ctrl-C at a terminal reaches the whole foreground process group. While a child has the terminal
+// (minisign at a passphrase prompt, git running hooks or a signing pinentry), Node ignores SIGINT,
+// so only the child stops and the command can clean up after it instead of dying mid-write.
+function shielded(fn) {
+  const ignore = () => {};
+  process.on('SIGINT', ignore);
+  try { return fn(); } finally { process.removeListener('SIGINT', ignore); }
+}
+
 function runGit(args, { cwd, stdio = 'pipe' } = {}) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', stdio });
-  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
+  const r = shielded(() => spawnSync('git', args, { cwd, encoding: 'utf8', stdio }));
+  return { status: r.status ?? 1, signal: r.signal ?? null, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
 }
 
 export function defaultContext() {
@@ -95,13 +104,21 @@ export function defaultContext() {
     now: () => new Date(),
     out: (line) => process.stdout.write(`${line}\n`),
     warn: (line) => process.stderr.write(`${line}\n`),
+    // Ctrl-C (an AbortError) and Ctrl-D (the stream closing) both come back as null: the human stopped.
     prompt: async (question) => {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
-      try { return await rl.question(question); } finally { rl.close(); }
+      try {
+        return await new Promise((resolve) => {
+          rl.once('close', () => resolve(null));
+          rl.question(question).then(resolve, () => resolve(null));
+        });
+      } finally {
+        rl.close();
+      }
     },
     runInteractive: (cmd, args, { cwd }) => {
-      const r = spawnSync(cmd, args, { cwd, stdio: INTERACTIVE_STDIO });
-      return { status: r.status ?? 1, error: r.error?.message };
+      const r = shielded(() => spawnSync(cmd, args, { cwd, stdio: INTERACTIVE_STDIO }));
+      return { status: r.status ?? 1, signal: r.signal ?? null, error: r.error?.message };
     },
     git: runGit,
     // ensureTool prints its own STOP/BLOCKED and exits on failure (bin/tools.mjs).
@@ -118,6 +135,12 @@ function blocked(rule, subject, fix, extra = {}) {
 
 function failure(message) {
   return { ok: false, kind: 'error', message };
+}
+
+// The human stopped the command. 130 is the shell's exit status for Ctrl-C.
+export const EXIT_INTERRUPTED = 130;
+function interrupted(message) {
+  return { ok: false, kind: 'error', exitCode: EXIT_INTERRUPTED, message: `Interrupted. ${message}` };
 }
 
 function octal(mode) {
@@ -149,7 +172,24 @@ function firstLine(text) {
 
 // ─── The command ─────────────────────────────────────────────────────────────
 
+// A filesystem error anywhere below (a root-owned ~/.agentsmyth, a key file that is a directory, a
+// read-only repo) is a setup problem: BLOCKED with the fix, never a stack trace. If the trust-root
+// file was already written, it is removed first, as for every other failure after the write.
 export async function approverInit(argv, ctx = defaultContext()) {
+  const state = { cleanup: null };
+  try {
+    return await initSteps(argv, ctx, state);
+  } catch (error) {
+    if (!error || typeof error.code !== 'string' || typeof error.syscall !== 'string') throw error;
+    if (state.cleanup) state.cleanup();
+    const keysDir = join(ctx.homeDir, '.agentsmyth', 'keys');
+    return blocked(`file-system error ${error.code} (${error.syscall})`, error.path ?? keysDir,
+      `check that you own ${keysDir} and every file in it (ls -la ${keysDir}), that each key is a readable file, `
+      + `and that this repository is writable; then run ${COMMAND} again`);
+  }
+}
+
+async function initSteps(argv, ctx, state) {
   const args = parseArgs(argv);
   if (!args.ok) return failure(args.message);
   if (args.help) return { ok: true, outcome: 'help' };
@@ -266,6 +306,7 @@ export async function approverInit(argv, ctx = defaultContext()) {
       const newKey = join(work, 'new.key');
       ctx.out(`Creating your approver key in ${keysDir}. minisign will ask for a new passphrase.`);
       const gen = ctx.runInteractive(minisign, ['-G', '-p', newPub, '-s', newKey], { cwd: work });
+      if (gen.signal) return interrupted('No key was created and nothing was written to this repository.');
       if (gen.status !== 0 || !existsSync(newPub) || !existsSync(newKey)) {
         return blocked(`minisign could not create the key (exit ${gen.status}${gen.error ? `, ${gen.error}` : ''})`, minisign,
           `run ${COMMAND} again; minisign printed the reason above`);
@@ -288,6 +329,7 @@ export async function approverInit(argv, ctx = defaultContext()) {
   const keyPath = join(keysDir, `${keyId}.key`);
   const pubPath = join(keysDir, `${keyId}.pub`);
   const recreatePub = `minisign -R -s ${keyPath} -p ${pubPath}`;
+  if (!created) ctx.out(`Using your existing key ${keyId} (${keyPath}).`);
   if (!existsSync(pubPath)) return blocked(`no public key beside ${keyPath}`, pubPath, recreatePub);
   const pubText = readFileSync(pubPath);
   const keyText = readFileSync(keyPath);
@@ -323,6 +365,10 @@ export async function approverInit(argv, ctx = defaultContext()) {
   ctx.out('');
   ctx.out(`Your approver key id is ${keyId}.`);
   const typed = await ctx.prompt('Type it back to confirm: ');
+  if (typed === null) {
+    return interrupted('Nothing was written to this repository.'
+      + (created ? ` Your new key stays in ${keysDir}; the next run reuses it.` : ''));
+  }
   if (String(typed ?? '').trim().toUpperCase() !== keyId) {
     return failure(`The key id you typed does not match ${keyId}. Nothing was written to this repository.`
       + (created ? ` Your new key stays in ${keysDir}; the next run reuses it.` : ''));
@@ -348,9 +394,14 @@ export async function approverInit(argv, ctx = defaultContext()) {
   });
   if (!record.ok) return blocked(`cannot build the signature record: ${record.detail}`, SIGNATURE_FILE, `report this as an agentsmyth bug`);
 
+  state.cleanup = cleanup;
   writeFileSync(listPath, listing.text);
   ctx.out(`Signing ${APPROVERS_FILE}. minisign will ask for your passphrase.`);
   const signed = ctx.runInteractive(minisign, ['-S', '-s', keyPath, '-m', listPath, '-x', sigPath, '-t', record.line], { cwd: root });
+  if (signed.signal) {
+    cleanup();
+    return interrupted(`${APPROVERS_FILE} was removed; nothing was committed.`);
+  }
   if (signed.status !== 0 || !existsSync(sigPath)) {
     cleanup();
     return blocked(`minisign could not sign ${APPROVERS_FILE} (exit ${signed.status}${signed.error ? `, ${signed.error}` : ''})`, minisign,
@@ -381,6 +432,10 @@ export async function approverInit(argv, ctx = defaultContext()) {
   }
   const message = `agentsmyth: add approver ${name} (${keyId})`;
   const commit = ctx.git(['commit', '-q', '-m', message], { cwd: root, stdio: ['inherit', 'inherit', 'pipe'] });
+  if (commit.signal) {
+    cleanup();
+    return interrupted(`${APPROVERS_FILE} and its signature were removed; nothing was committed.`);
+  }
   if (commit.status !== 0) {
     if (commit.stderr) ctx.warn(commit.stderr.trimEnd());
     cleanup();
@@ -405,7 +460,7 @@ export async function main(argv, ctx = defaultContext()) {
   }
   if (result.kind === 'error') {
     process.stderr.write(`${result.message}\n`);
-    process.exit(1);
+    process.exit(result.exitCode ?? 1);
   }
   refuse(result);
 }

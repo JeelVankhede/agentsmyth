@@ -115,11 +115,15 @@ async function run(env, argv = ['init'], over = {}) {
     warn: (line) => rec.warn.push(line),
     prompt: async (question) => {
       rec.prompts.push(question);
-      if (over.typed !== undefined) return over.typed;
+      if (over.typed !== undefined) return typeof over.typed === 'function' ? over.typed() : over.typed;
       return rec.out.join('\n').match(/key id is ([0-9A-F]{16})/)?.[1] ?? '';
     },
     runInteractive: (cmd, args, opts) => {
       rec.spawns.push({ cmd, args, opts });
+      if (over.interactive) {
+        const forced = over.interactive(args);
+        if (forced) return forced;
+      }
       const r = spawnSync(cmd, args, {
         cwd: opts.cwd,
         input: over.input ? over.input(args) : defaultInput(args),
@@ -130,7 +134,8 @@ async function run(env, argv = ['init'], over = {}) {
     },
     git: (args, opts) => {
       rec.gitCalls.push(args);
-      const r = base.git(args, opts);
+      const forced = over.gitResult ? over.gitResult(args) : null;
+      const r = forced ?? base.git(args, opts);
       if (over.afterGit) over.afterGit(args, opts);
       return r;
     },
@@ -290,6 +295,8 @@ let shared; // { env, keyId } reused by the reuse and already-set-up cases
   check('R4-reuse-second-repo', 'a second repo on the same machine reuses the key: no new key file, same key committed',
     r.result.ok && r.result.outcome === 'committed' && r.result.created === false && r.result.keyId === keyId
       && JSON.stringify(keyFiles(env.home)) === JSON.stringify(filesBefore) && !r.spawns.some((s) => s.args.includes('-G')), JSON.stringify(r.result));
+  check('R4-reuse-announced', 'reusing a key says so and names the key file (review F3)',
+    r.out.includes(`Using your existing key ${keyId} (${join(keysDir(env.home), `${keyId}.key`)}).`), r.out.join(' | '));
 
   const before = head(env.repo);
   const again = await run(env);
@@ -556,6 +563,91 @@ for (const [label, doubleEnv, kind, needle] of [
   { encoding: 'utf8' });
   check('R2-non-2x-blocked', 'the production resolver given a non-2.x --minisign-path exits 2 with WP-R28c\'s BLOCKED',
     child.status === 2 && child.stderr.startsWith('BLOCKED: --minisign-path is not minisign 2.x'), `exit ${child.status}: ${child.stderr}`);
+}
+
+// ─── Review F1: filesystem failures are BLOCKED, never a stack trace ─────────
+
+for (const [label, prep, code] of [
+  ['keys-path-is-a-file', (home) => { mkdirSync(join(home, '.agentsmyth'), { recursive: true }); writeFileSync(keysDir(home), 'x'); }, 'ENOTDIR'],
+  ['keys-dir-read-only', (home) => { mkdirSync(keysDir(home), { recursive: true, mode: 0o700 }); chmodSync(keysDir(home), 0o500); }, 'EACCES'],
+  ['agentsmyth-dir-read-only', (home) => { mkdirSync(join(home, '.agentsmyth'), { recursive: true }); chmodSync(join(home, '.agentsmyth'), 0o500); }, 'EACCES'],
+  ['key-unreadable', (home) => { const id = placeRealKey(home, 'pass'); chmodSync(join(keysDir(home), `${id}.key`), 0o000); }, 'EACCES'],
+  ['key-is-a-directory', (home) => { mkdirSync(join(keysDir(home), '0123456789ABCDEF.key'), { recursive: true }); chmodSync(keysDir(home), 0o700); writeFileSync(join(keysDir(home), '0123456789ABCDEF.pub'), readFileSync(join(REAL, 'pass.pub'))); }, 'EISDIR'],
+]) {
+  const env = newEnv();
+  prep(env.home);
+  let r;
+  try { r = await run(env); } catch (error) { r = { result: { threw: `${error.code} ${error.message}` } }; }
+  check(`R3-F1-${label}`, `${label}: BLOCKED naming ${code} and the fix, no exception, repo untouched`,
+    r.result.kind === 'blocked' && r.result.rule.includes(code) && r.result.fix.includes('ls -la') && porcelain(env.repo) === '', JSON.stringify(r.result));
+  for (const p of [join(env.home, '.agentsmyth'), keysDir(env.home)]) { try { chmodSync(p, 0o700); } catch { /* not a directory */ } }
+}
+
+{
+  const env = newEnv();
+  const before = head(env.repo);
+  const r = await run(env, ['init'], {
+    interactive: (args) => {
+      if (!args.includes('-S')) return null;
+      throw Object.assign(new Error('EACCES: permission denied, open'), { code: 'EACCES', syscall: 'open', path: sigPath(env.repo) });
+    },
+  });
+  check('R8-F1-error-after-write-cleans-up', 'a filesystem error after approvers.yaml is written: BLOCKED, the file removed, index clean, HEAD unchanged',
+    r.result.kind === 'blocked' && r.result.rule.includes('EACCES') && !existsSync(listPath(env.repo)) && !existsSync(sigPath(env.repo))
+      && indexNames(env.repo).length === 0 && head(env.repo) === before, JSON.stringify(r.result));
+  let threw = null;
+  try { await run(env, ['init'], { typed: () => { throw new TypeError('not a filesystem error'); } }); } catch (error) { threw = error; }
+  check('R8-F1-other-errors-propagate', 'an error that is not a filesystem error is not disguised as BLOCKED', threw instanceof TypeError);
+}
+
+// ─── Review F2: Ctrl-C stops the child, and the command cleans up ────────────
+
+{
+  const env = newEnv();
+  const r = await run(env, ['init'], { interactive: (args) => (args.includes('-G') ? { status: 1, signal: 'SIGINT' } : null) });
+  check('R4-F2-interrupt-at-generate', 'Ctrl-C while minisign creates the key: exit 130, no key, no temp directory, repo untouched',
+    r.result.kind === 'error' && r.result.exitCode === 130 && r.result.message.startsWith('Interrupted.')
+      && keyFiles(env.home).length === 0 && porcelain(env.repo) === '', `${JSON.stringify(r.result)} ${keyFiles(env.home)}`);
+
+  const env2 = newEnv();
+  const before = head(env2.repo);
+  const r2 = await run(env2, ['init'], { interactive: (args) => (args.includes('-S') ? { status: 1, signal: 'SIGINT' } : null) });
+  check('R8-F2-interrupt-at-sign', 'Ctrl-C at the signing passphrase: exit 130, approvers.yaml removed, a re-run starts clean',
+    r2.result.exitCode === 130 && !existsSync(listPath(env2.repo)) && !existsSync(sigPath(env2.repo)) && porcelain(env2.repo) === '' && head(env2.repo) === before,
+    JSON.stringify(r2.result));
+  const again = await run(env2);
+  check('R8-F2-rerun-after-interrupt', 'the next run after that interrupt commits normally', again.result.ok && again.result.outcome === 'committed', JSON.stringify(again.result));
+
+  const env3 = newEnv();
+  const r3 = await run(env3, ['init'], { gitResult: (args) => (args[0] === 'commit' ? { status: 1, signal: 'SIGINT', stdout: '', stderr: '' } : null) });
+  check('R9-F2-interrupt-at-commit', 'Ctrl-C during git commit (a hook or signing pinentry): exit 130, both files removed and unstaged',
+    r3.result.exitCode === 130 && !existsSync(listPath(env3.repo)) && indexNames(env3.repo).length === 0, JSON.stringify(r3.result));
+
+  const env4 = newEnv();
+  const r4 = await run(env4, ['init'], { typed: () => null });
+  check('R6-F2-interrupt-at-type-back', 'Ctrl-C or Ctrl-D at the type-back prompt: exit 130, nothing written, the new key kept',
+    r4.result.exitCode === 130 && r4.result.message.includes('Nothing was written') && r4.result.message.includes('the next run reuses it')
+      && porcelain(env4.repo) === '' && keyFiles(env4.home).length === 2, JSON.stringify(r4.result));
+
+  // The real context: a SIGINT to Node while a child runs must not kill Node. The child sends the
+  // signal to its parent, as the terminal does to the whole foreground group.
+  const lib = JSON.stringify(pathToFileURL(LIB).href);
+  const shieldProbe = (call) => spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { defaultContext } from ${lib};\nconst r = ${call};\nawait new Promise((ok) => setTimeout(ok, 200));\nconsole.log(JSON.stringify(r));`],
+  { encoding: 'utf8', cwd: env.base, timeout: 20_000 });
+  const p1 = shieldProbe(`defaultContext().runInteractive('/bin/sh', ['-c', 'kill -INT $PPID; sleep 0.3; exit 3'], { cwd: '.' })`);
+  check('RI3-F2-minisign-shielded', 'Node survives a SIGINT while minisign has the terminal, and sees the child\'s own result',
+    p1.status === 0 && JSON.parse(p1.stdout.trim() || '{}').status === 3, `exit ${p1.status} signal ${p1.signal} ${p1.stdout}`);
+  const p2 = shieldProbe(`defaultContext().git(['-c', 'alias.boom=!f() { kill -INT $(ps -o ppid= -p $PPID); sleep 0.3; exit 4; }; f', 'boom'], { cwd: '.' })`);
+  check('R9-F2-git-shielded', 'Node survives a SIGINT while git runs (hooks, signing pinentry)',
+    p2.status === 0 && JSON.parse(p2.stdout.trim() || '{}').status === 4, `exit ${p2.status} signal ${p2.signal} ${p2.stdout}`);
+  const p3 = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { defaultContext } from ${lib};\nconsole.log(JSON.stringify(await defaultContext().prompt('q? ')));`], { encoding: 'utf8', input: '', timeout: 20_000 });
+  check('R6-F2-prompt-closed-is-null', 'the real prompt returns null when input ends (Ctrl-D), instead of hanging or throwing',
+    p3.status === 0 && p3.stdout.trim().endsWith('null'), `exit ${p3.status} ${p3.stdout} ${p3.stderr}`);
+  const p4 = spawnSync(process.execPath, [CLI, 'approver', 'init'], { encoding: 'utf8' });
+  check('R1-F2-exit-130-mapped', 'main() maps an interrupt to exit 130 (checked through its source; the TTY check stops a child first)',
+    readFileSync(LIB, 'utf8').includes('process.exit(result.exitCode ?? 1)') && approver.EXIT_INTERRUPTED === 130 && p4.status === 3);
 }
 
 // ─── RI2 / RI3: refusal text and passphrase isolation ────────────────────────

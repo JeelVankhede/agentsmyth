@@ -7,9 +7,11 @@
 #
 # Uses a fresh HOME and git config under the scratch dir, never your own. Steps:
 #   1. repo A: create a key, then type the key id back wrongly   -> exit 1, nothing written
-#   2. repo A: reuse that key, type it back, sign, commit         -> exit 0, trust-root commit
-#   3. repo B: same HOME, reuse the key                           -> exit 0, no new key file
-#   4. repo A: run again                                          -> exit 0, "already set up"
+#   2. repo A: Ctrl-C at the type-back prompt                     -> exit 130, nothing written
+#   3. repo A: Ctrl-C at minisign's signing passphrase            -> exit 130, repo left clean
+#   4. repo A: reuse the key, type it back, sign, commit          -> exit 0, trust-root commit
+#   5. repo B: same HOME, reuse the key                           -> exit 0, no new key file
+#   6. repo A: run again                                          -> exit 0, "already set up"
 # Then it verifies both committed signatures with the Node verifier.
 
 set timeout 120
@@ -61,26 +63,43 @@ expect "Type it back to confirm: "   { send "0000000000000000\r" }
 expect "Nothing was written to this repository."
 finish "step 1" 1
 
-puts "=== step 2: reuse the key, type it back, sign, commit"
+puts "=== step 2: Ctrl-C at the type-back prompt"
+spawn node $cli approver init --minisign-path $minisign
+expect "Using your existing key $keyid"
+expect "Type it back to confirm: "   { send "\003" }
+expect "Interrupted. Nothing was written to this repository."
+finish "step 2" 130
+
+puts "=== step 3: Ctrl-C at minisign's signing passphrase"
+spawn node $cli approver init --minisign-path $minisign
+expect "Type it back to confirm: "   { send "$keyid\r" }
+expect -re {Password \([^)]*\): }    { send "\003" }
+expect "Interrupted."
+finish "step 3" 130
+set dirty [exec git -C $repoA status --porcelain]
+puts "=== git status after step 3: '$dirty'"
+if {$dirty ne ""} { puts "=== LIVE RUN FAILED: repo not clean"; exit 1 }
+
+puts "=== step 4: reuse the key, type it back, sign, commit"
 spawn node $cli approver init --minisign-path $minisign
 expect "Type it back to confirm: "   { send "$keyid\r" }
 expect -re {Password \([^)]*\): }    { send "$pass\r" }
 expect "This repo now trusts key $keyid."
-finish "step 2" 0
+finish "step 4" 0
 
-puts "=== step 3: second repo, same machine"
+puts "=== step 5: second repo, same machine"
 cd $repoB
 spawn node $cli approver init --minisign-path $minisign
 expect "Type it back to confirm: "   { send [string tolower $keyid]\r }
 expect -re {Password \([^)]*\): }    { send "$pass\r" }
 expect "This repo now trusts key $keyid."
-finish "step 3" 0
+finish "step 5" 0
 
-puts "=== step 4: repo A again"
+puts "=== step 6: repo A again"
 cd $repoA
 spawn node $cli approver init --minisign-path $minisign
 expect "already set up"
-finish "step 4" 0
+finish "step 6" 0
 
 puts "\n=== key directory:"
 puts [exec ls -l [file join $env(HOME) .agentsmyth keys]]
