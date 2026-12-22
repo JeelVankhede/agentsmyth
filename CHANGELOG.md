@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rules.md` gains the `human-approval-only` rule: approval is produced only by a human running
   agentsmyth in their own terminal; agents never run `agentsmyth approve` or `approver init` and
   never edit a signed file.
+- A pinned tool downloader for the commands that need minisign 2.0.1 or glow 3.0.0. It uses a
+  suitable copy from `--minisign-path`/`--glow-path` or PATH when there is one. Otherwise it
+  downloads the official release into `~/.agentsmyth/bin`, checks the archive and the binary against
+  SHA-256 values pinned in agentsmyth, and honours `HTTPS_PROXY` and `NO_PROXY`. A hash mismatch
+  stops with the tamper message; any other failure gives the download URL, the expected SHA-256 and
+  both alternatives.
 
 ## [1.1.1] - 2026-10-12
 

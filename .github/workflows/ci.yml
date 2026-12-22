@@ -90,5 +90,8 @@ jobs:
       - name: Run approval library tests
         run: npm run approval-lib:test
 
+      - name: Run tool downloader tests
+        run: npm run tools:test
+
       - name: Build docs site
         run: npm run site:build
