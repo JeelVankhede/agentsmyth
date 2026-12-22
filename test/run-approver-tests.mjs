@@ -77,7 +77,11 @@ function newRepo(base, { initialised = true } = {}) {
     mkdirSync(join(repo, 'workflow', 'config'), { recursive: true });
     writeFileSync(join(repo, 'workflow', 'config', 'repo-profile.yaml'), 'repository:\n  default_branch: main\n');
     git(repo, 'add', '-A');
-    git(repo, 'commit', '-q', '-m', 'base');
+    // An explicit identity: the base commit must not depend on the global config a case swaps out.
+    // On Linux, git has no fallback name when user.name is unset (macOS uses the account's full name),
+    // so a case running with no name left this commit undone and the file staged (CI run 51116141086).
+    const base = git(repo, '-c', 'user.name=Fixture Base', '-c', 'user.email=base@example.com', 'commit', '-q', '-m', 'base');
+    if (base.status !== 0) throw new Error(`fixture setup: base commit failed in ${repo}: ${base.stderr}`);
   }
   return repo;
 }

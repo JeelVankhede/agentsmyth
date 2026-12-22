@@ -47,7 +47,7 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 | `npm run finding-closure:test` | pass | `53/53 finding-closure clauses verified` |
 | every other `:test` script | pass | setup-checks 24/24, setup-refs 5/5, root-resolution 24/24, init-prepare-interop 61/61, upgrade-path 178 passed / 0 failed / 1 platform skip, path-containment 21/21, checkpoint-approval 13/13, tuning-merge 18/18, commit-coverage 8/8, domain-placeholders 5/5, setup-validator-definitions-root 3/3, agents-md 33/33 |
 | `git diff release/2.0.0 -- package.json` | pass | two `scripts` lines added; no `dependencies` change |
-| CI on the pushed branch (RI8) | pending | waits for the user's approval to commit the fix pass and push |
+| CI on the pushed branch (RI8) | fail, then pending | run 51116141086 on `4b6015f`: `approver:test` 111/112 (T1, a test-fixture defect, fixed); re-run waits for the next push |
 
 ## Manifest Coverage
 
@@ -120,12 +120,22 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 ## Findings
 
 - No new product defects in Test. The review's F1, F2 and F3 fixes were exercised live (Manual QA 1, steps 2 and 3).
+- **T1 — CI run 51116141086 failed one check in the test fixture, not the product. Fixed.**
+  - Run: on `4b6015f`, ubuntu-latest, Node v24.24.0. `approver:test` gave `111/112`, with `[FAIL] R7-no-name`. The refusal was "other files are already staged", with subject `workflow/config/repo-profile.yaml`.
+  - Cause: `newRepo()` made the fixture's base commit with whatever global git config was active. `R7-no-name` swaps in a config with no `user.name`.
+    - On macOS, git falls back to the account's full name. Trial this session: a commit with no `user.name` succeeded with author `Jeel`.
+    - On Linux there is no fallback, so the base commit failed silently, `repo-profile.yaml` stayed staged, and init correctly refused on the staged file.
+  - Fix:
+    - the base commit uses an explicit identity (`-c user.name=Fixture Base -c user.email=…`);
+    - fixture setup now throws if that commit fails, so a broken fixture can't pass as a product refusal.
+  - Re-check: `approver:test` 112/112 locally. The `missing-name-allowed` mutant is still killed with the new setup: applied to a scratch copy, it gives `111/112` with `[FAIL] R7-no-name`.
+  - This is the WP-R28c lesson again: the fixture depended on the host platform, and only CI on the other platform showed it. Pushing at Test caught it before Ship.
 
 ## Skipped Checks
 
 | Check | Reason | Risk | Owner | Blocks Ship? | Manifest IDs |
 |---|---|---|---|---|---|
-| CI on the pushed commit (RI8) | not pushed yet: the fix pass is uncommitted and needs the user's approval | a Linux-only failure, as WP-R28c had | user approval, then agent | yes, until green | RI8, RI5 |
+| CI on the pushed commit (RI8) | run 51116141086 failed on a test-fixture defect (T1, fixed); the re-run waits for the next push | a Linux-only failure, as WP-R28c had | user approval, then agent | yes, until green | RI8, RI5 |
 | Native Windows run | no Windows host; `approver:test` skips on Windows by design | Windows-only defects (Ctrl-C delivery, ACLs on `~/.agentsmyth/keys`) | maintainer (OI-125) | no | RI7 |
 | Linux live run with the real minisign | no Linux host with a TTY here | Linux terminal behaviour differs from macOS | maintainer | no; CI covers the suite on Linux | RI9 |
 
@@ -140,6 +150,7 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 ## User Approvals
 
 - Commit, push and open the PR (2026-12-22). The user was asked "Can I commit, push and open the PR?" and answered, verbatim: "yes".
+- Commit and push the T1 fixture fix (2026-12-22). The user was asked "Can I commit and push it?" and answered, verbatim: "Yes".
 
 ## Sign-Off
 
