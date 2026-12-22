@@ -2,7 +2,7 @@
 slug: wp-r28d-approver-init
 version: 1
 artifact: verify
-status: blocked
+status: ready-for-next-phase
 created: 2026-12-22
 updated: 2026-12-22
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8, RI9, RI10, RI11]
@@ -13,9 +13,9 @@ upstream:
   - workflow/artifacts/reviews/wp-r28d-approver-init-v1.md
 orchestration:
   phase: test
-  status: blocked
+  status: ready-for-next-phase
   next_phase: ship
-  blockers: [RI8]
+  blockers: []
   user_checkpoint: none
 ---
 
@@ -47,7 +47,7 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 | `npm run finding-closure:test` | pass | `53/53 finding-closure clauses verified` |
 | every other `:test` script | pass | setup-checks 24/24, setup-refs 5/5, root-resolution 24/24, init-prepare-interop 61/61, upgrade-path 178 passed / 0 failed / 1 platform skip, path-containment 21/21, checkpoint-approval 13/13, tuning-merge 18/18, commit-coverage 8/8, domain-placeholders 5/5, setup-validator-definitions-root 3/3, agents-md 33/33 |
 | `git diff release/2.0.0 -- package.json` | pass | two `scripts` lines added; no `dependencies` change |
-| CI on the pushed branch (RI8) | fail, then pending | run 51116141086 on `4b6015f`: `approver:test` 111/112 (T1, a test-fixture defect, fixed); re-run waits for the next push |
+| CI on the pushed branch (RI8) | pass | run 51116141086 on `4b6015f` failed (T1, a test-fixture defect); run 51118352235 on `c083db0` passed: ubuntu-latest, `node: v24.24.0`, `112/112 approver checks passed`, `144/144 approval-library checks passed`, `92/92 tool-downloader checks passed` (`[SKIP] R5-zip-install`, GNU tar), `57/57 conformance checks passed` |
 
 ## Manifest Coverage
 
@@ -69,10 +69,10 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 | RI2 | `RI2-no-copied-refusal-text`; filesystem errors go through `refuse` (review F1) | pass |
 | RI3 | `RI3-*`, `RI3-F2-minisign-shielded`; Manual QA 1 (the passphrase is typed into minisign's own prompt) | pass |
 | RI4 | `RI4-*` structure comparison against real 2.0.1 files; suite imports no network module | pass |
-| RI5 | `conformance:test`; CI and release steps present | pass locally; CI pending (RI8) |
+| RI5 | `conformance:test`; CI step "Run approver init tests" ran in run 51118352235 | pass |
 | RI6 | Automated Checks; `approver:mutation` | pass |
 | RI7 | `RI7-win32-*` (stubbed) | pass (stubbed only; see Skipped Checks) |
-| RI8 | CI on the pushed commit | pending |
+| RI8 | CI run 51118352235 on `c083db0`: success | pass |
 | RI9 | Manual QA 1, 2 and 3 | pass |
 | RI10 | Ship-owned | not in Test scope |
 | RI11 | `D-RI11-*` | pass |
@@ -135,7 +135,6 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 
 | Check | Reason | Risk | Owner | Blocks Ship? | Manifest IDs |
 |---|---|---|---|---|---|
-| CI on the pushed commit (RI8) | run 51116141086 failed on a test-fixture defect (T1, fixed); the re-run waits for the next push | a Linux-only failure, as WP-R28c had | user approval, then agent | yes, until green | RI8, RI5 |
 | Native Windows run | no Windows host; `approver:test` skips on Windows by design | Windows-only defects (Ctrl-C delivery, ACLs on `~/.agentsmyth/keys`) | maintainer (OI-125) | no | RI7 |
 | Linux live run with the real minisign | no Linux host with a TTY here | Linux terminal behaviour differs from macOS | maintainer | no; CI covers the suite on Linux | RI9 |
 
@@ -143,7 +142,7 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 
 - role: Senior QA
 - decision: the live runs (Manual QA 1–3) count as RI9 evidence. They drive the real binary, a real TTY and real git, which the suite can't.
-- decision: CI is Test evidence (WP-R28c lesson). Test stays `blocked` until CI is green on the pushed commit.
+- decision: CI is Test evidence (WP-R28c lesson). The first run caught T1, a Linux-only fixture defect, and Test stayed `blocked` until run 51118352235 passed.
 - constraint: no Windows host; RI7 is stubbed-only evidence.
 - downstream: Ship cites the CI run id and updates Notion.
 
@@ -154,4 +153,4 @@ All of these were run this session on the tree above. Raw output is in scratchpa
 
 ## Sign-Off
 
-- Recommendation: hold until CI is green on the pushed commit (RI8), then ship.
+- Recommendation: ship. Every R and RI has evidence. CI is green on `c083db0`. The remaining skipped checks (native Windows, a Linux live run) don't block Ship.
