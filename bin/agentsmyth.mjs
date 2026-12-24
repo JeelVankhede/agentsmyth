@@ -243,11 +243,19 @@ if (command === 'check') {
     process.exit(1);
   }
 
+  // A trust-root refusal (WP-R28e) exits 3 (STOP, tampering) or 2 (BLOCKED, setup), and the hook and
+  // CI must see that code, not a generic 1. The strongest one any validator returned wins.
+  let refusalExit = 0;
+  const noteRefusal = (e) => {
+    if (e?.status === 3 || e?.status === 2) refusalExit = Math.max(refusalExit, e.status);
+  };
+
   let lifecycleFailed = false;
   try {
     execFileSync(process.execPath, [resolvedValidator, ...forwardedArgs], { stdio: 'inherit', cwd: checkRoot });
   } catch (e) {
     lifecycleFailed = true;
+    noteRefusal(e);
   }
 
   // The council-record contract, run where consumers actually are.
@@ -294,8 +302,9 @@ if (command === 'check') {
     if (resolvedConfig) {
       try {
         execFileSync(process.execPath, [resolvedConfig], { stdio: 'inherit', cwd: checkRoot });
-      } catch {
+      } catch (e) {
         configFailed = true;
+        noteRefusal(e);
         // NAME THE LIKELY CAUSE when the definitions are stale.
         //
         // Wiring this validator in created a new misdiagnosis trap, found immediately on my own
@@ -344,7 +353,7 @@ if (command === 'check') {
     }
   }
 
-  process.exit(setupCompleteFailed || lifecycleFailed || councilFailed || configFailed ? 1 : 0);
+  process.exit(refusalExit || (setupCompleteFailed || lifecycleFailed || councilFailed || configFailed ? 1 : 0));
 }
 
 // ─── prepare ───────────────────────────────────────────────────────────────

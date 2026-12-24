@@ -19,12 +19,18 @@ import {
   validateSchema,
   wf,
 } from './lib.mjs';
+import { refuse } from './approval.mjs';
+import { enforceTrustRoot, NO_KEY_REFUSAL } from './trust-root.mjs';
 
 const args = process.argv.slice(2);
 const phaseArgIdx = args.indexOf('--phase');
 const slugArgIdx = args.indexOf('--slug');
 const targetPhase = phaseArgIdx !== -1 ? args[phaseArgIdx + 1] : null;
 const targetSlug = slugArgIdx !== -1 ? args[slugArgIdx + 1] : null;
+
+// WP-R28e: which approver keys this repo trusts, read from git history. Refuses (exit 3 or 2) on a
+// broken trust root before either mode runs, and otherwise prints the trust-root line.
+const trustRoot = enforceTrustRoot({ root: repoRoot });
 
 // ── Phase gate check (--phase mode) ───────────────────────────────────────
 // Checks that the required upstream artifact exists and is ready before the
@@ -86,6 +92,9 @@ const PLACEHOLDER_EVIDENCE = /^(tbd|n\/a|na|-|none|pending|todo|<[^>]*>)$/i;
 function requireCheckpointApproval(parsed, partFile, targetPhase, errors, details) {
   const checkpoint = parsed.frontmatter.orchestration?.user_checkpoint;
   if (!checkpoint || checkpoint === 'none') return;
+
+  // A checkpoint needs a human approval, and a repo with no approver key cannot have one.
+  if (trustRoot.state === 'no-key') refuse(NO_KEY_REFUSAL);
 
   const approval = checkpointApprovalSection(parsed.body);
   if (!approval) {

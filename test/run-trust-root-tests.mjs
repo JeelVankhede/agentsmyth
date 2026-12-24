@@ -369,6 +369,84 @@ const sigPath = (repo) => join(repo, fx.SIG);
   check('RI2-approval-git-free', 'approval.mjs still imports no child_process', !lib.includes('child_process'));
 }
 
+// ─── Gates (child processes): R1, R2, R9 ─────────────────────────────────────
+const VALIDATORS = join(dirname(LIB));
+const DEFS = join(repoRoot, 'src', 'workflow');
+const CLI = join(repoRoot, 'bin', 'agentsmyth.mjs');
+const VALID_BRIEF = readFileSync(join(__dirname, 'fixtures/checkpoint-approval/valid/artifacts/briefs/checkpoint-test-v1.md'), 'utf8');
+
+function addBrief(repo, checkpoint) {
+  const dir = join(repo, 'workflow', 'artifacts', 'briefs');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'checkpoint-test-v1.md'), VALID_BRIEF.replace('user_checkpoint: brief-review', `user_checkpoint: ${checkpoint}`));
+}
+
+function gate(repo, name, args = []) {
+  const r = spawnSync(process.execPath, [join(VALIDATORS, name), ...args], {
+    cwd: repo, encoding: 'utf8', env: { ...process.env, AGENTSMYTH_HOME: DEFS },
+  });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', all: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+}
+const phasePlan = ['--phase', 'plan', '--slug', 'checkpoint-test'];
+const KEYLESS_LINE = 'trust root: none · no approver key (agentsmyth approver init)';
+
+{
+  const repo = fx.newRepo();
+  addBrief(repo, 'none');
+  const r = gate(repo, 'check-lifecycle.mjs', phasePlan);
+  check('R2-keyless-no-checkpoint', 'keyless: a --phase gate on an artifact with no checkpoint passes and prints the keyless line',
+    r.status === 0 && r.stdout.includes(KEYLESS_LINE), r.all);
+}
+{
+  const repo = fx.newRepo();
+  addBrief(repo, 'brief-review');
+  const r = gate(repo, 'check-lifecycle.mjs', phasePlan);
+  check('R2-keyless-checkpoint', 'keyless: an artifact reaching a checkpoint is BLOCKED (exit 2) with the init fix',
+    r.status === 2 && r.stderr.includes('BLOCKED: no approver key in this repo') && r.stderr.includes('Fix: agentsmyth approver init'), r.all);
+}
+{
+  const { repo, key } = fx.keyedRepo({ name: 'Gate Approver' });
+  addBrief(repo, 'brief-review');
+  const line = `trust root ${fx.git(repo, 'rev-parse', '--short=7', 'HEAD')} · approvers: ${key.keyId} (Gate Approver)`;
+  const phase = gate(repo, 'check-lifecycle.mjs', phasePlan);
+  check('R9-line-phase', 'keyed: check-lifecycle --phase prints the trust-root line and passes the approved checkpoint',
+    phase.status === 0 && phase.stdout.includes(line), phase.all);
+  const stat = gate(repo, 'check-lifecycle.mjs');
+  check('R9-line-static', 'keyed: static check-lifecycle prints the trust-root line', stat.stdout.includes(line), stat.all);
+  const conf = gate(repo, 'check-config.mjs');
+  check('R9-line-config', 'keyed: check-config prints the trust-root line', conf.stdout.includes(line), conf.all);
+  const keyless = gate(fx.newRepo(), 'check-config.mjs');
+  check('R9-line-config-keyless', 'keyless: check-config prints the keyless line', keyless.stdout.includes(KEYLESS_LINE), keyless.all);
+}
+{
+  const { repo } = fx.keyedRepo();
+  addBrief(repo, 'none');
+  writeFileSync(listPath(repo), readFileSync(listPath(repo), 'utf8').replace('Fixture Approver', 'Someone Else'));
+  for (const [name, args, label] of [
+    ['check-config.mjs', [], 'check-config'],
+    ['check-lifecycle.mjs', [], 'static check-lifecycle'],
+    ['check-lifecycle.mjs', phasePlan, 'check-lifecycle --phase'],
+  ]) {
+    const r = gate(repo, name, args);
+    check(`R1-tamper-${label.replace(/\W+/g, '-')}`, `${label} exits 3 on a tampered list, before any output of its own`,
+      r.status === 3 && r.stdout === '' && r.stderr.startsWith('STOP: human approval bypass detected'), r.all);
+  }
+}
+{
+  const cli = (repo) => spawnSync(process.execPath, [CLI, 'check', ...phasePlan], {
+    cwd: repo, encoding: 'utf8', env: { ...process.env, AGENTSMYTH_HOME: DEFS },
+  });
+  const { repo } = fx.keyedRepo();
+  addBrief(repo, 'none');
+  writeFileSync(listPath(repo), readFileSync(listPath(repo), 'utf8').replace('Fixture Approver', 'Someone Else'));
+  const tampered = cli(repo);
+  check('R1-cli-stop', 'agentsmyth check keeps a validator\'s STOP exit code (3)', tampered.status === 3, `${tampered.status} ${tampered.stderr}`);
+  const keyless = fx.newRepo();
+  addBrief(keyless, 'brief-review');
+  const blockedRun = cli(keyless);
+  check('R1-cli-blocked', 'agentsmyth check keeps a validator\'s BLOCKED exit code (2)', blockedRun.status === 2, `${blockedRun.status} ${blockedRun.stderr}`);
+}
+
 fx.cleanup();
 console.log(`\n${passed}/${passed + failed} trust-root checks passed`);
 if (failed > 0) {

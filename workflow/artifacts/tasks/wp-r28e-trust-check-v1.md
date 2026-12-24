@@ -21,17 +21,17 @@ orchestration:
 
 ## Active Phase
 
-- Phase: Phase 2 - Gate wiring
-- Manifest IDs: R1, R2, R9
-- Exit gate: `node test/run-trust-root-tests.mjs` exits 0 including the gate cases, and `npm run build` succeeds.
+- Phase: Phase 3 - Re-key the suites the switch breaks
+- Manifest IDs: RI6
+- Exit gate: `npm run checkpoint-approval:test`, `conformance:test`, `violations:test` and `finding-closure:test` exit 0; every edited fixture or suite listed with its reason.
 
 ## Plan Phases Overview
 
 | Phase | Status | Manifest IDs |
 |---|---|---|
 | Phase 1 - Trust-root module and its suite | complete | R3, R4, R5, R6, R7, R8, R10, RI2, RI8 |
-| Phase 2 - Gate wiring | active | R1, R2, R9 |
-| Phase 3 - Re-key the suites the switch breaks | pending | RI6 |
+| Phase 2 - Gate wiring | complete | R1, R2, R9 |
+| Phase 3 - Re-key the suites the switch breaks | active | RI6 |
 | Phase 4 - Shipping, CI and mutation harness | pending | RI3, RI4, RI5, RI7 |
 | Phase 5 - Full verification run | pending | RI1, RI6 |
 | Phase 6 - Test, Ship and Reflect | not Build-owned | RI9, RI10 |
@@ -44,7 +44,8 @@ orchestration:
 
 ## Scope
 
-- In scope (Phase 2): `src/workflow/validators/check-lifecycle.mjs`, `src/workflow/validators/check-config.mjs`, `bin/agentsmyth.mjs`, `test/run-trust-root-tests.mjs`.
+- In scope (Phase 3): `test/run-checkpoint-approval-tests.mjs`, `test/fixtures/keyed-repo.mjs`, plus any suite the full run shows failing for this reason (listed below).
+- In scope (Phase 2, done): `src/workflow/validators/check-lifecycle.mjs`, `src/workflow/validators/check-config.mjs`, `bin/agentsmyth.mjs`, `test/run-trust-root-tests.mjs`.
 - In scope (Phase 1, done): `src/workflow/validators/trust-root.mjs` (new), `src/workflow/validators/approval.mjs` (export one normalised-hash helper only), `test/run-trust-root-tests.mjs` (new), `test/fixtures/keyed-repo.mjs` (new).
 - Out of scope (Phase 1): gate call sites, CLI, build script, CI, other suites (Phases 2 to 4).
 
@@ -53,7 +54,10 @@ orchestration:
 - `src/workflow/validators/trust-root.mjs` — new: `verifyTrustRoot`, `gitRunner`, `trustRootLine`, `enforceTrustRoot`, `NO_KEY_REFUSAL` — IDs: R1, R3, R4, R5, R6, R7, R8, R10, RI2, RI8
 - `src/workflow/validators/approval.mjs` — export `normalizedBytes` (LF, BOM stripped, nothing removed); no other change — IDs: RI2, RI8
 - `test/fixtures/keyed-repo.mjs` — new: isolated temp repos, keys and signatures through the minisign double — IDs: RI4, RI6
-- `test/run-trust-root-tests.mjs` — new: 41 checks for Phase 1 — IDs: RI4, R1, R3–R10, RI2, RI8
+- `test/run-trust-root-tests.mjs` — new: 41 checks for Phase 1, then 11 gate checks in Phase 2 (52 total) — IDs: RI4, R1, R2, R3–R10, RI2, RI8
+- `src/workflow/validators/check-lifecycle.mjs` — calls `enforceTrustRoot` once at entry, before both modes; `requireCheckpointApproval` refuses `NO_KEY_REFUSAL` when the repo is keyless and a checkpoint is declared — IDs: R1, R2, R9
+- `src/workflow/validators/check-config.mjs` — calls `enforceTrustRoot` before the config loop — IDs: R1, R9
+- `bin/agentsmyth.mjs` — `check` keeps exit 3 or 2 from check-lifecycle or check-config (3 wins over 2) instead of folding them into 1 — IDs: R1
 
 ## Implementation Log
 
@@ -64,6 +68,12 @@ orchestration:
 - Missing objects: `blobAt` uses `ls-tree` then `cat-file`, so "path absent at this commit" and "object not in this clone" are told apart. The latter is BLOCKED with the shallow text, for partial clones (risk register row 6).
 - Ed25519: `parseApprovers` reports an Ed25519 `public_key` as `malformed-approvers`. The version check re-reads that line with `parsePublicKey`, so it is BLOCKED rather than STOP.
 - R2/R4 text: `formatRefusal`'s blocked form gives `BLOCKED: shallow clone, trust root not in history (workflow/approvers.yaml)` and `Fix: git fetch --unshallow` on the next line. That is the deviation D5 anticipated, recorded here and for Notion at Ship.
+
+### Phase 2
+
+- D5 and D6 as planned. Both gates call `enforceTrustRoot({ root: repoRoot })`: on a refusal nothing of their own is printed first (`R1-tamper-*` asserts empty stdout).
+- The keyless BLOCK sits at the top of `requireCheckpointApproval`, after the `none` early return, so it fires exactly where a checkpoint is declared. As built, its text is `BLOCKED: no approver key in this repo (workflow/approvers.yaml)` / `Fix: agentsmyth approver init` (the formatRefusal deviation from Phase 1).
+- `npm run build` writes only untracked output. Until Phase 4 adds `trust-root.mjs` and `approval.mjs` to `setupValidators`, the local `validators/check-config.mjs` cannot resolve its new import. Phase 4's exit gate checks both files exist.
 
 ## Verification Items
 
@@ -86,6 +96,8 @@ orchestration:
 | `node test/run-trust-root-tests.mjs` | Phase 1 | exit 0, 41/41 | about 15 s, mostly scrypt in the double's key generation |
 | `npm run approval-lib:test` | Phase 1 | exit 0, 144/144 | |
 | `grep -c child_process src/workflow/validators/approval.mjs` | RI2 | 0 | |
+| `node test/run-trust-root-tests.mjs` | Phase 2 | exit 0, 52/52 | adds R1 (tamper, CLI 3 and 2), R2 (keyless with and without checkpoint), R9 (three gates, keyed and keyless) |
+| `npm run build` | Phase 2 | exit 0 | `build-bundle: ok`; no tracked file changed |
 
 ## Dispatch Log
 
@@ -104,3 +116,4 @@ none
 | Phase | Status | Completed | Notes |
 |---|---|---|---|
 | Phase 1 | complete | 2026-12-24 | exit gate met: suite 41/41, approval-lib 144/144 |
+| Phase 2 | complete | 2026-12-24 | exit gate met: suite 52/52, build ok |
