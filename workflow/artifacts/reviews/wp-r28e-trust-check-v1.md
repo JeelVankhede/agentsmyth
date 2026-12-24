@@ -2,7 +2,7 @@
 slug: wp-r28e-trust-check
 version: 1
 artifact: review
-status: blocked
+status: ready-for-next-phase
 created: 2026-12-24
 updated: 2026-12-24
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8]
@@ -12,9 +12,9 @@ upstream:
   - workflow/artifacts/tasks/wp-r28e-trust-check-v1.md
 orchestration:
   phase: review
-  status: blocked
+  status: ready-for-next-phase
   next_phase: test
-  blockers: [F1, F2]
+  blockers: []
   user_checkpoint: none
 council:
   mode: single-agent
@@ -26,7 +26,7 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 
 ## Findings
 
-### F1 — P1 — Local git state that rewrites history invisibly makes the gate trust an agent's key — open
+### F1 — P1 — Local git state that rewrites history invisibly makes the gate trust an agent's key — resolved
 
 - Category: security / contract (R3, R5, parent R2 "replacing the trusted key means rewriting the trust root, a visible history change").
 - Where: `src/workflow/validators/trust-root.mjs`, `gitRunner`. git runs with the repo's own object substitution switched on.
@@ -48,7 +48,7 @@ Single-agent review: the task class is Standard, and councils run only for Compl
   - Add tests `R3-replace-forgery` and `R3-graft-forgery` (STOP), and three harness mutants, one dropping each switch.
   - The commit-graph switch has no practical forgery fixture (writing a lying commit-graph needs a hand-built binary file). It is defended by the mutant only if a test can observe it. Otherwise record it as a hardening without a test, in the task artifact.
 
-### F2 — P1 — Restoring an earlier signed version of the list is trusted, against R5 — open
+### F2 — P1 — Restoring an earlier signed version of the list is trusted, against R5 — resolved
 
 - Category: correctness / contract (R5: "every later version must be signed by a key listed in the version at that commit's first parent").
 - Where: `trust-root.mjs` walk, `if (verified.has(versionKey(list, sig))) continue;`. Added during Build so a root made on a feature branch survives a `--no-ff` merge (task, Phase 1 log). It accepts content equal to *any* version verified anywhere in history.
@@ -60,7 +60,7 @@ Single-agent review: the task class is Standard, and councils run only for Compl
   - Any other content must be signed by a key in the first parent's verified version, or is STOP if the first parent has none.
   - Add test `R5-rollback-to-dropped-key` (STOP), and keep `R5-root-on-branch` passing. Add a harness mutant restoring the any-version shortcut.
 
-### F3 — P2 — No CHANGELOG entry, though the change breaks existing behaviour — open
+### F3 — P2 — No CHANGELOG entry, though the change breaks existing behaviour — resolved
 
 - Category: docs / release risk.
 - Where: `CHANGELOG.md` `[Unreleased]`. WP-R28a, c and d each added an entry; this diff adds none.
@@ -72,12 +72,21 @@ Single-agent review: the task class is Standard, and councils run only for Compl
   Every gate also prints a trust-root line.
 - Proposed fix: add a `### Breaking` bullet for the first two, and an `### Added` bullet for the trust-root check, the printed line and the exit codes, in the existing style.
 
-### F4 — P3 — A failing git command reads as a shallow clone — open
+### F4 — P3 — A failing git command reads as a shallow clone — resolved
 
 - Category: error clarity.
 - Where: `trust-root.mjs` `walk`. The exit status of the `log --diff-filter=A` and `rev-list` calls is not checked. On failure the output is empty, and the walk falls through to `shallowBlocked()`.
 - What: a corrupt object store, or git failing for another reason, is reported as "shallow clone … Fix: git fetch --unshallow", which sends the human the wrong way. It still refuses, so nothing gets through.
 - Proposed fix: check both statuses. On failure, return BLOCKED `could not read git history` naming the git command, with the fix `run git fsck, then re-run the check`. Add a test through a runner that fails `rev-list`.
+
+### Resolution (fix pass, 2026-12-24, approved by the user: "Fix all")
+
+- F1 — fixed: `GIT_SAFETY` on every git call; `R3-replace-forgery` and `R3-graft-forgery` STOP; `R3-git-safety-switches`; mutants `replace-refs-honoured`, `grafts-honoured`, `commit-graph-used`, `safety-not-applied`.
+- F2 — fixed: the merge shortcut is limited to a verified version held by one of the commit's own parents; `R5-rollback-to-dropped-key` STOP and `R5-root-on-branch` still passes; mutants `rollback-allowed`, `merge-shortcut-off`.
+- F3 — fixed: CHANGELOG `[Unreleased]` Breaking and Added entries.
+- F4 — fixed: `historyBlocked`; `R4-history-unreadable`; mutant `history-failure-as-shallow`.
+
+Evidence is in the task artifact's fix-pass log and Command Results.
 
 ## Checked and fine
 
@@ -95,9 +104,9 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 | Severity | Open | Found | IDs | Status |
 |---|---|---|---|---|
 | P0 | 0 | 0 | — | — |
-| P1 | 2 | 2 | F1, F2 | open |
-| P2 | 1 | 1 | F3 | open |
-| P3 | 1 | 1 | F4 | open |
+| P1 | 0 | 2 | F1, F2 | resolved |
+| P2 | 0 | 1 | F3 | resolved |
+| P3 | 0 | 1 | F4 | resolved |
 
 ## Requirement Coverage
 
@@ -105,9 +114,9 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 |---|---|---|
 | R1 | `enforceTrustRoot` at gate entry; memo; `R1-*` | covered |
 | R2 | `requireCheckpointApproval` keyless BLOCK; `R2-*`; checkpoint-approval `no-approver-key` | covered |
-| R3 | root self-signature and note checks; `R3-*` | partial (F1: a replaced or grafted root is trusted) |
+| R3 | root self-signature and note checks; `R3-*`, including the replace and graft forgeries | covered (F1 resolved) |
 | R4 | shallow check before root lookup; `R4-*` | covered (F4 is message clarity only) |
-| R5 | chain walk; `R5-*` | partial (F2: rollback accepted; F1) |
+| R5 | chain walk; `R5-*`, including the rollback | covered (F2 resolved) |
 | R6 | index then working tree; `R6-*` | covered |
 | R7 | removal across all parents, re-add, untracked; `R7-*` | covered |
 | R8 | Ed25519 and runtime BLOCKED; `R8-*` | covered |
@@ -117,7 +126,7 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 | RI2 | module boundary; `RI2-approval-git-free` | covered |
 | RI3 | `setupValidators`; consumer sweep | covered |
 | RI4 | suite wired in package.json, ci.yml, release.yml; conformance r22 | covered |
-| RI5 | harness 33/33 | covered (gains F1 and F2 mutants) |
+| RI5 | harness 39/39 after the fix pass | covered |
 | RI6 | full run, 26 commands; mutation audit 0/248 | covered |
 | RI7 | `ci.yml` `fetch-depth: 0` | covered (CI run at Test) |
 | RI8 | `RI8-crlf`, `RI8-crlf-committed` | covered (native Windows a Test gap) |
@@ -140,6 +149,7 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 | `mutation:audit` 0/248 | accepted | unchanged baseline |
 | `trust-root:mutation` 33/33 | accepted | after two survivors were fixed in Build |
 | Review trials `rv/rollback.mjs`, `rv/replace.mjs`, `rv/grafts.mjs`, `rv/hardened.mjs` | reproduce F1 and F2 | run against `3bebfad` |
+| Fix pass: suite 62/62, harness 39/39, 26 CI commands exit 0 | accepted | task artifact Command Results |
 | Push and CI | not run | Test-owned (RI9) |
 
 ## Residual Risk
@@ -149,4 +159,4 @@ Single-agent review: the task class is Standard, and councils run only for Compl
 
 ## Recommendation
 
-hold — fix F1 and F2 before Test (both P1). F3 and F4 are small and belong in the same fix pass.
+pass — F1 to F4 resolved in the fix pass the user approved ("Fix all"); the review trials that reproduced F1 and F2 are now suite cases. Test may start.
