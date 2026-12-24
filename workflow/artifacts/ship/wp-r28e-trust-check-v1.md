@@ -2,7 +2,7 @@
 slug: wp-r28e-trust-check
 version: 1
 artifact: ship
-status: blocked-for-user
+status: ready-for-next-phase
 created: 2026-12-25
 updated: 2026-12-25
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8, RI9, RI10]
@@ -14,7 +14,7 @@ upstream:
   - workflow/artifacts/verify/wp-r28e-trust-check-v1.md
 orchestration:
   phase: ship
-  status: blocked-for-user
+  status: ready-for-next-phase
   next_phase: reflect
   blockers: []
   user_checkpoint: ship-review
@@ -117,13 +117,25 @@ none
 
 ## Checkpoint Approval
 
+- Checkpoint: ship-review
+- Gates: the merge of PR #80 into `release/2.0.0`.
+- Status: approved
+- User's own words (verbatim, this turn, 2026-12-25): "Ship is approved"
+- What was approved, as proposed to the user:
+  1. write Reflect;
+  2. push the verify, ship and Reflect artifact commits;
+  3. wait for CI to pass on that commit;
+  4. merge PR #80 into `release/2.0.0`;
+  5. set Notion Status to Done and fill in the Shipped Date.
+- CI at approval: run 51637488976 passed on `e2063a3`.
+
 ## Exit Gate
 
 - [x] Recommendation is ship / hold / hold-with-waiver.
 - [x] Every R and RI has a coverage row.
 - [x] Rollback trigger and action defined.
 - [x] All configured gates checked or marked not applicable with config reference. CI is green on `e2063a3`.
-- [ ] Ship-review approval recorded.
+- [x] Ship-review approval recorded.
 
 ## Next Phase
 

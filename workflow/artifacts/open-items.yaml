@@ -328,3 +328,17 @@ items:
     status: open
     first_seen_run: wp-r28d-approver-init-v1
     manifest_ids: [RI7]
+  - id: OI-129
+    source: follow-up
+    owner: workflow owner
+    next_action: "Decide whether the fast pre-commit path (`agentsmyth check --staged`, check-commit-coverage.mjs) should read the trust root when a commit stages workflow/approvers.yaml or its .minisig2. Today only check-lifecycle and check-config verify it (WP-R28e scope), so a commit that only edits the key list passes the hook and the next full gate STOPs it. A targeted check (only when those two paths are staged) would keep the fast path fast."
+    status: open
+    first_seen_run: wp-r28e-trust-check-v1
+    manifest_ids: [R6]
+  - id: OI-130
+    source: follow-up
+    owner: maintainer
+    next_action: "Run `agentsmyth approver init` in this repo once `agentsmyth prepare` has run from release/2.0.0 (WP-R28e Q1): until then this repo's own phase gates BLOCK wherever an artifact declares a checkpoint. Dogfoods WP-R28d and WP-R28e on the real repo; also commit the trust root before WP-R28h switches approvals to signatures."
+    status: open
+    first_seen_run: wp-r28e-trust-check-v1
+    manifest_ids: [R2]
