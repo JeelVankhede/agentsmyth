@@ -61,6 +61,8 @@
     "tools:mutation": "node test/mutate-tools.mjs",
     "approver:test": "node test/run-approver-tests.mjs",
     "approver:mutation": "node test/mutate-approver.mjs",
+    "trust-root:test": "node test/run-trust-root-tests.mjs",
+    "trust-root:mutation": "node test/mutate-trust-root.mjs",
     "capture:gate": "node scripts/capture-gate-refusal.mjs",
     "site:dev": "vitepress dev site",
     "site:build": "vitepress build site",

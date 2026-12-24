@@ -13,7 +13,11 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
+      # Full history: every gate reads the approver key list's trust root from git history, and in a
+      # shallow clone a repo that has a key list is BLOCKED (git fetch --unshallow).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -95,6 +99,9 @@ jobs:
 
       - name: Run approver init tests
         run: npm run approver:test
+
+      - name: Run trust root tests
+        run: npm run trust-root:test
 
       - name: Build docs site
         run: npm run site:build

@@ -21,9 +21,9 @@ orchestration:
 
 ## Active Phase
 
-- Phase: Phase 4 - Shipping, CI and mutation harness
-- Manifest IDs: RI3, RI4, RI5, RI7
-- Exit gate: `npm run build` succeeds; `validators/trust-root.mjs` and `validators/approval.mjs` exist; `conformance:test` and `consumer-sweep:test` exit 0; harness kill count recorded with every survivor explained.
+- Phase: Phase 5 - Full verification run
+- Manifest IDs: RI1, RI6
+- Exit gate: build, validate and every ci.yml suite plus `mutation:audit` exit 0; `git diff release/2.0.0 -- package.json` shows no `dependencies` change.
 
 ## Plan Phases Overview
 
@@ -32,8 +32,8 @@ orchestration:
 | Phase 1 - Trust-root module and its suite | complete | R3, R4, R5, R6, R7, R8, R10, RI2, RI8 |
 | Phase 2 - Gate wiring | complete | R1, R2, R9 |
 | Phase 3 - Re-key the suites the switch breaks | complete | RI6 |
-| Phase 4 - Shipping, CI and mutation harness | active | RI3, RI4, RI5, RI7 |
-| Phase 5 - Full verification run | pending | RI1, RI6 |
+| Phase 4 - Shipping, CI and mutation harness | complete | RI3, RI4, RI5, RI7 |
+| Phase 5 - Full verification run | active | RI1, RI6 |
 | Phase 6 - Test, Ship and Reflect | not Build-owned | RI9, RI10 |
 
 ## Branch / Repo Status
@@ -63,6 +63,14 @@ orchestration:
 - `src/workflow/validators/trust-root.mjs` — Phase 3: comment reworded to drop an internal tracker id, which `shipped-neutrality` forbids in shipped `src/` (comment-only) — IDs: RI6
 - `src/workflow/validators/check-config.mjs` — Phase 3: comment reworded to drop an internal tracker id, which `shipped-neutrality` forbids in shipped `src/` (comment-only) — IDs: RI6
 - `src/workflow/validators/check-lifecycle.mjs` — Phase 3: comment reworded to drop an internal tracker id, which `shipped-neutrality` forbids in shipped `src/` (comment-only) — IDs: RI6
+- `scripts/build-bundle.mjs` — Phase 4: `approval.mjs` and `trust-root.mjs` added to `setupValidators`, since `check-config.mjs` now imports them — IDs: RI3
+- `package.json` — Phase 4: `trust-root:test` and `trust-root:mutation` scripts — IDs: RI4, RI5
+- `.github/workflows/ci.yml` — Phase 4: checkout `fetch-depth: 0`; "Run trust root tests" step — IDs: RI4, RI7
+- `.github/workflows/release.yml` — Phase 4: `npm run trust-root:test` in the suite block — IDs: RI4
+- `test/mutate-trust-root.mjs` — Phase 4: new mutation harness, 32 mutants over trust-root.mjs and the two gates — IDs: RI5
+- `test/run-trust-root-tests.mjs` — Phase 4: three cases added and one tightened, found while writing mutants that would otherwise survive (`R7-staged-not-on-disk`, `R5-v3-by-dropped-key`, `R4-missing-object`; `R7-two-roots` now asserts its reason) — IDs: RI5, R4, R5, R7
+- `src/workflow/validators/trust-root.mjs` — Phase 4 (harness findings): presence and root lookups use `--full-history`; a commit with no list where any parent had one is a removal (`otherParentsHaveList`); the HEAD-level removal check, now unreachable, removed — IDs: R5, R7, RI5
+- `test/run-trust-root-tests.mjs` — Phase 4 (harness findings): `R7-dropped-by-merge`, `RI8-crlf-committed` — IDs: R7, RI8, RI5
 - `bin/agentsmyth.mjs` — `check` keeps exit 3 or 2 from check-lifecycle or check-config (3 wins over 2) instead of folding them into 1 — IDs: R1
 
 ## Implementation Log
@@ -88,6 +96,25 @@ orchestration:
   - `conformance` (2 FAILs): `every-validator-wired` wanted `trust-root.mjs` registered in validate-template, but it is a library like `approval.mjs`, so it is exempted the same way. `shipped-neutrality` found `WP-R28` in four new comments.
   - `finding-closure` F1.2: it re-runs the conformance suite, so it cleared with conformance. Not edited.
 - `violations` passed unchanged. No fixture file was edited, and no other suite was edited.
+
+### Phase 4
+
+- `setupValidators` gains the two modules; after `npm run build`, `validators/` holds `approval.mjs` and `trust-root.mjs`, and `node validators/check-config.mjs` runs standalone (prints the keyless line, `check-config: ok`).
+- The harness follows `test/mutate-approver.mjs`: copies `src/workflow/validators/` to a scratch tree, mutates a copy, runs the suite with `TRUST_ROOT_LIB`. The suite's gate cases run the copied `check-lifecycle.mjs` and `check-config.mjs`, so gate mutants are reached too. Like `approver:mutation`, it is an npm script, not a CI step.
+- Not registered with `run-mutation-audit.mjs` (plan said "register the suite with the audit"). That audit mutates only `errors.push(` sites. `trust-root.mjs` has none, and the gates gained none (they refuse through `approval.mjs`). Adding a 15 s suite to each of about 250 sites would add roughly an hour per release with no new reach. `test/mutation-baseline.json` left alone. Phase 5's `mutation:audit` run confirms the baseline still holds.
+- `bin/agentsmyth.mjs`'s exit-code pass-through is not a harness target: the suite's CLI cases run the tracked CLI. It is defended by `R1-cli-stop` and `R1-cli-blocked`.
+
+### Phase 4 — harness findings
+
+First harness run: 32 mutants, 30 killed, 2 survived. Both were followed up, and one exposed a real bypass.
+
+- `removal-at-head-allowed` survived, and following it found a **bypass**. Root made on a branch, then merged with `git merge -s ours`, drops the list. git's default history simplification skips a merge that matches its first parent, so `git log -1 HEAD -- workflow/approvers.yaml` found nothing. The repo read as `no-key`, so a trust root could disappear without a STOP. Fixed:
+  - presence and root lookups now use `--full-history`, as the walk already did;
+  - the walk treats a commit with no list as a removal when *any* parent had one, not just the first, naming that commit;
+  - the HEAD-level removal check could no longer be reached, so it was removed rather than kept as dead code.
+
+  New test `R7-dropped-by-merge`, and two new mutants, `presence-simplified` and `merge-removal-allowed`.
+- `raw-bytes-verified` survived because a CRLF working tree normalises to the same content key as its LF version, so the walk never re-verifies it. The normalised `verify` only matters for a new version committed with CRLF and signed over its LF form. New test `RI8-crlf-committed`.
 
 ## Verification Items
 
@@ -119,6 +146,15 @@ orchestration:
 | `node test/run-conformance-tests.mjs` | Phase 3 | exit 0, 57/57 | |
 | `node test/run-violation-tests.mjs` | Phase 3 | exit 0 | attribution sweep 123/123 |
 | `node test/run-finding-closure-probes.mjs` | Phase 3 | exit 0, 53/53 | |
+| `node test/run-trust-root-tests.mjs` | Phase 4 | exit 0, 55/55 | three cases added for mutants |
+| `npm run build` | Phase 4 | exit 0 | `validators/`: approval.mjs, check-config.mjs, check-setup-complete.mjs, lib.mjs, trust-root.mjs |
+| `node validators/check-config.mjs` | RI3 | exit 0 | keyless line, `check-config: ok` |
+| `node test/run-conformance-tests.mjs` | Phase 4 | exit 0, 57/57 | includes r22 every-suite-runs-in-ci |
+| `node test/run-consumer-sweep-tests.mjs` | Phase 4 | exit 0, 10/10 | |
+| `node test/mutate-trust-root.mjs` | Phase 4, run 1 | exit 1: 32 mutants, 30 killed, 2 survived | raw-bytes-verified, removal-at-head-allowed; see harness findings |
+| `node test/run-trust-root-tests.mjs` | Phase 4, after fixes | exit 0, 57/57 | |
+| `node test/mutate-trust-root.mjs` | Phase 4, run 2 | exit 0: 33 mutants, 33 killed, 0 survived | |
+| `npm run build`, conformance, consumer-sweep | Phase 4, final | exit 0; 57/57; 10/10 | after the trust-root fixes |
 
 ## Dispatch Log
 
@@ -139,3 +175,4 @@ none
 | Phase 1 | complete | 2026-12-24 | exit gate met: suite 41/41, approval-lib 144/144 |
 | Phase 2 | complete | 2026-12-24 | exit gate met: suite 52/52, build ok |
 | Phase 3 | complete | 2026-12-24 | exit gate met: the four suites exit 0; edits listed under Changed Files |
+| Phase 4 | complete | 2026-12-24 | exit gate met: build ok, both modules in validators/, conformance 57/57, consumer-sweep 10/10, harness 33/33 killed |

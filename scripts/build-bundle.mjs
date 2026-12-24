@@ -131,7 +131,8 @@ for (const rel of walkFiles('src/adapters')) {
 
 // ─── validators/ (setup-time copies) ──────────────────────────────────────
 
-const setupValidators = ['lib.mjs', 'check-config.mjs', 'check-setup-complete.mjs'];
+// check-config.mjs checks the trust root, so the two modules it imports for that travel with it.
+const setupValidators = ['lib.mjs', 'check-config.mjs', 'check-setup-complete.mjs', 'approval.mjs', 'trust-root.mjs'];
 for (const name of setupValidators) {
   copyFile(`src/workflow/validators/${name}`, `validators/${name}`);
 }

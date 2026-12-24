@@ -185,6 +185,58 @@ const sigPath = (repo) => join(repo, fx.SIG);
   check('R5-root-on-branch', 'a root made on a feature branch and merged with --no-ff is trusted', r.state === 'trusted' && r.commit === root, text(r));
 }
 
+{
+  // Trust moves with the list: once v2 drops the root key, that key can no longer sign.
+  const { repo, key } = fx.keyedRepo();
+  const next = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(next), key);
+  fx.commitAll(repo, 'v2 hands over to the next key');
+  const third = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(third), key);
+  fx.commitAll(repo, 'v3 signed by the dropped root key');
+  const r = verifyAt(repo);
+  check('R5-v3-by-dropped-key', 'a third version signed by a key the second version dropped is STOP',
+    isStop(r) && text(r).includes(`Expected: signed by ${next.keyId}`), text(r));
+}
+{
+  // A clone missing an object the tree names (a partial clone): BLOCKED with the unshallow fix.
+  const { repo } = fx.keyedRepo();
+  const base = trust.gitRunner(repo);
+  const noBlobs = (args) => (args[0] === 'cat-file' ? { status: 128, stdout: Buffer.alloc(0) } : base(args));
+  const r = verifyAt(repo, noBlobs);
+  check('R4-missing-object', 'a list object missing from the clone is BLOCKED with the unshallow fix',
+    isBlocked(r) && text(r).includes('Fix: git fetch --unshallow'), text(r));
+}
+
+{
+  // A merge that drops the list only its second parent had.
+  const repo = fx.newRepo();
+  const key = fx.newKey();
+  fx.git(repo, 'checkout', '-q', '-b', 'feature');
+  fx.writeSignedList(repo, fx.listText(key), key);
+  fx.commitAll(repo, 'agentsmyth: add approver');
+  fx.git(repo, 'checkout', '-q', 'main');
+  writeFileSync(join(repo, 'other.txt'), 'main work\n');
+  fx.commitAll(repo, 'main work');
+  fx.git(repo, 'merge', '-q', '-s', 'ours', '--no-edit', 'feature');
+  const merge = fx.git(repo, 'rev-parse', 'HEAD');
+  const r = verifyAt(repo);
+  check('R7-dropped-by-merge', 'a merge that drops the list (merge -s ours of the branch holding it) is STOP naming the merge',
+    isStop(r) && text(r).includes('the key list was removed') && text(r).includes(merge.slice(0, 7)), text(r));
+}
+{
+  // A new version committed with CRLF endings (a Windows checkout with autocrlf off), signed over
+  // its LF form as agentsmyth signs: the signature covers the normalised bytes.
+  const { repo, key } = fx.keyedRepo();
+  const next = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(next), key);
+  writeFileSync(listPath(repo), readFileSync(listPath(repo), 'utf8').replace(/\n/g, '\r\n'));
+  fx.commitAll(repo, 'v2 committed with CRLF');
+  const r = verifyAt(repo);
+  check('RI8-crlf-committed', 'a version committed with CRLF line endings verifies over its LF-normalised bytes',
+    r.state === 'trusted' && r.approvers[0].key_id === next.keyId, text(r));
+}
+
 // ─── R6: index and working tree ──────────────────────────────────────────────
 {
   const { repo } = fx.keyedRepo();
@@ -261,7 +313,8 @@ const sigPath = (repo) => join(repo, fx.SIG);
   fx.commitAll(repo, 'another root');
   const merge = spawnSync('git', ['merge', '-q', '--no-edit', '-X', 'ours', 'second'], { cwd: repo, encoding: 'utf8' });
   const r = verifyAt(repo);
-  check('R7-two-roots', 'two independently added lists merged together are STOP', merge.status === 0 && isStop(r), text(r));
+  check('R7-two-roots', 'two independently added lists merged together are STOP (a list added after the root)',
+    merge.status === 0 && isStop(r) && text(r).includes('a key list was added after the trust root'), text(r));
 }
 {
   const repo = fx.newRepo();
@@ -272,6 +325,15 @@ const sigPath = (repo) => join(repo, fx.SIG);
   fx.git(repo, 'add', '-A');
   const staged = verifyAt(repo);
   check('R7-staged-only', 'a staged list with no history is BLOCKED, not trusted', isBlocked(staged), text(staged));
+}
+{
+  const repo = fx.newRepo();
+  const key = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(key), key);
+  fx.git(repo, 'add', '-A');
+  unlinkSync(listPath(repo));
+  const r = verifyAt(repo);
+  check('R7-staged-not-on-disk', 'a list staged but deleted from disk, never committed, is BLOCKED, not no-key', isBlocked(r) && text(r).includes('never been committed'), text(r));
 }
 
 // ─── R8: algorithm and runtime ───────────────────────────────────────────────

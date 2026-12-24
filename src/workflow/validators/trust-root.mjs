@@ -186,7 +186,9 @@ function walk(root, git) {
   const onDisk = workingFile(root, APPROVERS_FILE);
   const staged = git(['ls-files', '--cached', '--', APPROVERS_FILE]);
   const inIndex = staged.status === 0 && out(staged) !== '';
-  const history = git(['log', '-1', '--format=%H', 'HEAD', '--', APPROVERS_FILE]);
+  // --full-history everywhere: git's default simplification skips a merge that matches its first
+  // parent, so a list that only ever lived on a merged-away branch would read as never existing.
+  const history = git(['log', '-1', '--full-history', '--format=%H', 'HEAD', '--', APPROVERS_FILE]);
   const inHistory = history.status === 0 && out(history) !== '';
   if (!onDisk && !inIndex && !inHistory) return NO_KEY;
 
@@ -204,7 +206,7 @@ function walk(root, git) {
       `remove ${APPROVERS_FILE} and ${APPROVERS_SIGNATURE_FILE}, then run ${INIT_FIX}`);
   }
 
-  const added = git(['log', '--diff-filter=A', '--topo-order', '--reverse', '--format=%H', 'HEAD', '--', APPROVERS_FILE]);
+  const added = git(['log', '--full-history', '--diff-filter=A', '--topo-order', '--reverse', '--format=%H', 'HEAD', '--', APPROVERS_FILE]);
   const rootCommit = out(added).split('\n')[0];
   if (!rootCommit) return shallowBlocked();
 
@@ -234,7 +236,11 @@ function walk(root, git) {
       continue;
     }
     if (!list) {
-      if (!parentList) continue; // only a stray signature changed, with no list on either side
+      // Any parent, not just the first: a merge that drops a list only its second parent had (say
+      // `git merge -s ours` of the branch holding the root) is a removal too.
+      const hadList = parentList ? true : otherParentsHaveList(git, commit);
+      if (hadList === null) return shallowBlocked();
+      if (!hadList) continue; // only a stray signature changed, with no list on any side
       return stop(`${APPROVERS_FILE} at ${short}`, 'the key list was removed');
     }
     if (verified.has(versionKey(list, sig))) continue;
@@ -253,7 +259,6 @@ function walk(root, git) {
   // HEAD, then the index (the pre-commit gate commits the index), then the working tree.
   const headList = blobAt(git, 'HEAD', APPROVERS_FILE);
   const headSig = blobAt(git, 'HEAD', APPROVERS_SIGNATURE_FILE);
-  if (!headList) return stop(`${APPROVERS_FILE} at HEAD`, 'the key list was removed');
   let current = verified.get(versionKey(headList, headSig));
   if (!current) return stop(`${APPROVERS_FILE} at HEAD`, 'HEAD holds a version the history walk never verified');
 
@@ -277,6 +282,17 @@ function walk(root, git) {
 function firstParent(git, commit) {
   const r = git(['rev-parse', '--verify', '-q', `${commit}^1`]);
   return r.status === 0 ? out(r) : null;
+}
+
+// True when a parent after the first holds the list, null when one of their objects is missing.
+function otherParentsHaveList(git, commit) {
+  const parents = out(git(['rev-list', '--parents', '-n', '1', commit])).split(/\s+/).slice(2);
+  for (const parent of parents) {
+    const list = blobAt(git, parent, APPROVERS_FILE);
+    if (list?.missing) return null;
+    if (list) return true;
+  }
+  return false;
 }
 
 // ─── Gate side ───────────────────────────────────────────────────────────────
