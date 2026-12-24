@@ -300,6 +300,13 @@ function normalizedBinary(input) {
   return s.replace(/\r\n/g, '\n');
 }
 
+// LF-normalised, BOM-stripped bytes of a whole file, with nothing removed. The trust root hashes and
+// verifies these, so a CRLF checkout of workflow/approvers.yaml verifies the same as the LF bytes
+// `approver init` signed.
+export function normalizedBytes(input) {
+  return Buffer.from(normalizedBinary(input), 'latin1');
+}
+
 // The bytes an approval signs: LF-normalised, BOM stripped, with the top-level frontmatter key
 // `orchestration:` and its indented block removed (the agent keeps updating that block after
 // approval, and it carries no human authority). Line-based on purpose: it must not depend on
