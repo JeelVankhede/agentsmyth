@@ -2,7 +2,7 @@
 slug: wp-r28e-trust-check
 version: 1
 artifact: task
-status: in-progress
+status: ready-for-next-phase
 created: 2026-12-24
 updated: 2026-12-24
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8]
@@ -11,7 +11,7 @@ upstream:
   - workflow/artifacts/plans/wp-r28e-trust-check-v1.md
 orchestration:
   phase: build
-  status: in-progress
+  status: ready-for-next-phase
   next_phase: review
   blockers: []
   user_checkpoint: none
@@ -21,9 +21,9 @@ orchestration:
 
 ## Active Phase
 
-- Phase: Phase 5 - Full verification run
+- Phase: Phase 5 - Full verification run (Build's; complete)
 - Manifest IDs: RI1, RI6
-- Exit gate: build, validate and every ci.yml suite plus `mutation:audit` exit 0; `git diff release/2.0.0 -- package.json` shows no `dependencies` change.
+- Build is complete. RI9 (push and CI at Test) and RI10 (Notion at Ship) belong to Phase 6, which is not Build-owned.
 
 ## Plan Phases Overview
 
@@ -33,7 +33,7 @@ orchestration:
 | Phase 2 - Gate wiring | complete | R1, R2, R9 |
 | Phase 3 - Re-key the suites the switch breaks | complete | RI6 |
 | Phase 4 - Shipping, CI and mutation harness | complete | RI3, RI4, RI5, RI7 |
-| Phase 5 - Full verification run | active | RI1, RI6 |
+| Phase 5 - Full verification run | complete | RI1, RI6 |
 | Phase 6 - Test, Ship and Reflect | not Build-owned | RI9, RI10 |
 
 ## Branch / Repo Status
@@ -41,6 +41,7 @@ orchestration:
 | Moment | Branch | Status | Notes |
 |---|---|---|---|
 | Before edits | `feat/wp-r28e-trust-check` | `## feat/wp-r28e-trust-check` (clean after `7e3f07a`, the Think and Plan artifacts) | no unrelated changes |
+| At handoff | `feat/wp-r28e-trust-check` | clean after `8523cce` apart from this artifact; 5 commits ahead of `release/2.0.0`, not pushed | scope-fence ok; every change is listed above |
 
 ## Scope
 
@@ -155,6 +156,9 @@ First harness run: 32 mutants, 30 killed, 2 survived. Both were followed up, and
 | `node test/run-trust-root-tests.mjs` | Phase 4, after fixes | exit 0, 57/57 | |
 | `node test/mutate-trust-root.mjs` | Phase 4, run 2 | exit 0: 33 mutants, 33 killed, 0 survived | |
 | `npm run build`, conformance, consumer-sweep | Phase 4, final | exit 0; 57/57; 10/10 | after the trust-root fixes |
+| `npm run build`; `npm run validate`; every `run:` in ci.yml (24 commands, read from the file) | Phase 5 | all 26 exit 0 | build-bundle, validate-template, validate-example, violations, conformance, setup-checks, setup-refs, root-resolution, init-prepare-interop, upgrade-path, path-containment, finding-closure, checkpoint-approval, tuning-merge, commit-coverage, domain-placeholders, setup-validator-definitions-root, agents-md, consumer-sweep, approval-lib, tools, approver, trust-root (23 s), site:build |
+| `npm run mutation:audit` | Phase 5 | exit 0, `0/248 rules undefended`, `mutation-audit: ok` | 3591 s; baseline unchanged, so `test/mutation-baseline.json` not edited |
+| `git diff release/2.0.0 -- package.json` | RI1 | only `+trust-root:test` and `+trust-root:mutation` | `dependencies` unchanged |
 
 ## Dispatch Log
 
@@ -163,6 +167,14 @@ none
 ## Architecture Notes
 
 - role: Senior Engineer
+- decision: `verifyTrustRoot` returns a result, and `enforceTrustRoot` refuses or prints. The walk is tested in-process; the gates own the exits.
+- decision: versions are identified by LF-normalised content, not by commit. That is what lets a list verified on a branch be trusted where it is merged, and what makes an unchanged CRLF checkout the same version.
+- decision: `--full-history` on every history query (presence, root and walk), and a removal is judged against all parents. Found by the harness: without it, `merge -s ours` of the branch holding the root made the repo read as keyless.
+- constraint: no environment variable reaches the module. The only seam is the `git` parameter; tests build real repos.
+- tradeoff: the trust-root suite is not in `mutation:audit`'s SUITES, since it would add about an hour per release for no reachable site. Its own harness (`trust-root:mutation`) covers it, run by hand like `approver:mutation`.
+- deviation: R2 and R4 texts follow `formatRefusal`'s blocked shape, `BLOCKED: <rule> (workflow/approvers.yaml)` with `Fix: <command>` on the next line, not the Notion page's one-line form. Ship records it on Notion.
+- downstream (Review focus): the walk in `trust-root.mjs` (verified-version map, removal across parents, root selection when two lists are added), the index/working-tree tip, and the keyless BLOCK placement in `requireCheckpointApproval`.
+- downstream (Test): push and CI (RI9); a live check against a list signed by the real minisign 2.0.1 (the suite already verifies the committed real-binary fixture, `R3-real-minisign`); gate overhead on a one-version repo; native Windows remains a gap (OI-125).
 
 ## Blockers
 
@@ -176,3 +188,4 @@ none
 | Phase 2 | complete | 2026-12-24 | exit gate met: suite 52/52, build ok |
 | Phase 3 | complete | 2026-12-24 | exit gate met: the four suites exit 0; edits listed under Changed Files |
 | Phase 4 | complete | 2026-12-24 | exit gate met: build ok, both modules in validators/, conformance 57/57, consumer-sweep 10/10, harness 33/33 killed |
+| Phase 5 | complete | 2026-12-24 | exit gate met: 26 commands exit 0, mutation audit 0/248, no dependency change |
