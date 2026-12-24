@@ -65,7 +65,7 @@ orchestration:
 - `src/workflow/validators/check-config.mjs` — Phase 3: comment reworded to drop an internal tracker id, which `shipped-neutrality` forbids in shipped `src/` (comment-only) — IDs: RI6
 - `src/workflow/validators/check-lifecycle.mjs` — Phase 3: comment reworded to drop an internal tracker id, which `shipped-neutrality` forbids in shipped `src/` (comment-only) — IDs: RI6
 - `scripts/build-bundle.mjs` — Phase 4: `approval.mjs` and `trust-root.mjs` added to `setupValidators`, since `check-config.mjs` now imports them — IDs: RI3
-- `package.json` — Phase 4: `trust-root:test` and `trust-root:mutation` scripts — IDs: RI4, RI5
+- `package.json` — Phase 4: `trust-root:test` and `trust-root:mutation` scripts; `dependencies` unchanged — IDs: RI4, RI5, RI1
 - `.github/workflows/ci.yml` — Phase 4: checkout `fetch-depth: 0`; "Run trust root tests" step — IDs: RI4, RI7
 - `.github/workflows/release.yml` — Phase 4: `npm run trust-root:test` in the suite block — IDs: RI4
 - `test/mutate-trust-root.mjs` — Phase 4: new mutation harness, 32 mutants over trust-root.mjs and the two gates — IDs: RI5
