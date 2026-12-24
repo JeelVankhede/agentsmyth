@@ -72,6 +72,10 @@ orchestration:
 - `test/run-trust-root-tests.mjs` — Phase 4: three cases added and one tightened, found while writing mutants that would otherwise survive (`R7-staged-not-on-disk`, `R5-v3-by-dropped-key`, `R4-missing-object`; `R7-two-roots` now asserts its reason) — IDs: RI5, R4, R5, R7
 - `src/workflow/validators/trust-root.mjs` — Phase 4 (harness findings): presence and root lookups use `--full-history`; a commit with no list where any parent had one is a removal (`otherParentsHaveList`); the HEAD-level removal check, now unreachable, removed — IDs: R5, R7, RI5
 - `test/run-trust-root-tests.mjs` — Phase 4 (harness findings): `R7-dropped-by-merge`, `RI8-crlf-committed` — IDs: R7, RI8, RI5
+- `src/workflow/validators/trust-root.mjs` — Review fix pass: F1 `GIT_SAFETY` (commit-graph off, replace refs off, grafts off) applied to every git call; F2 a merge may take a version unchanged only from one of its own parents (`parentsOf`); F4 `historyBlocked` for failed `log` or `rev-list` — IDs: R3, R4, R5
+- `test/run-trust-root-tests.mjs` — Review fix pass: `R5-rollback-to-dropped-key`, `R3-replace-forgery`, `R3-graft-forgery`, `R3-git-safety-switches`, `R4-history-unreadable`; `R10-no-env` now flags only a named variable read — IDs: R3, R4, R5, R10
+- `test/mutate-trust-root.mjs` — Review fix pass: mutants for each git switch, the rollback shortcut and the history-failure message — IDs: RI5
+- `CHANGELOG.md` — Review fix pass (F3): three Breaking bullets and one Added entry under [Unreleased] — IDs: R2, R4, R9
 - `bin/agentsmyth.mjs` — `check` keeps exit 3 or 2 from check-lifecycle or check-config (3 wins over 2) instead of folding them into 1 — IDs: R1
 
 ## Implementation Log
@@ -117,6 +121,21 @@ First harness run: 32 mutants, 30 killed, 2 survived. Both were followed up, and
   New test `R7-dropped-by-merge`, and two new mutants, `presence-simplified` and `merge-removal-allowed`.
 - `raw-bytes-verified` survived because a CRLF working tree normalises to the same content key as its LF version, so the walk never re-verifies it. The normalised `verify` only matters for a new version committed with CRLF and signed over its LF form. New test `RI8-crlf-committed`.
 
+### Review fix pass (F1 to F4)
+
+Approved by the user ("Fix all") on the review's hold recommendation.
+
+- **F1:** `gitRunner` runs `git -c core.commitGraph=false …` with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE` set to `os.devNull`, all from one exported `GIT_SAFETY`. The replace and graft forgeries from the review trials are now tests (STOP). A forged commit-graph has no practical fixture, since it needs a hand-built binary file. Its switch is defended by `R3-git-safety-switches` (a shape check) and the `commit-graph-used` mutant: hardening without a behavioural test.
+- **F2:** the content shortcut now requires the version to be held by one of the commit's own parents and already verified. This keeps `R5-root-on-branch` and refuses `R5-rollback-to-dropped-key`. `firstParent` and `otherParentsHaveList` were folded into `parentsOf`; removal is still judged across all parents.
+- **F3:** CHANGELOG entries. `CHANGELOG.md` is outside every phase's Touches, so it is recorded under Waivers.
+- **F4:** a failed `log --diff-filter=A` or `rev-list` is BLOCKED `could not read git history (git <command>)`, with the fix `run git fsck, then re-run the check`.
+
+## Waivers
+
+| waived_gate_or_requirement_id | reason | residual_risk | owner | follow_up_action | approval_evidence |
+|---|---|---|---|---|---|
+| scope-fence (Phase 4 Touches) | `CHANGELOG.md` is edited to close Review F3; no plan phase lists it | none: a docs-only file that Ship would otherwise have had to add | agent | Ship confirms the entries match the shipped behaviour | user, on the review's F1 to F4 fix pass: "Fix all" |
+
 ## Verification Items
 
 | Manifest ID | Verification target | Expected result |
@@ -158,6 +177,10 @@ First harness run: 32 mutants, 30 killed, 2 survived. Both were followed up, and
 | `npm run build`, conformance, consumer-sweep | Phase 4, final | exit 0; 57/57; 10/10 | after the trust-root fixes |
 | `npm run build`; `npm run validate`; every `run:` in ci.yml (24 commands, read from the file) | Phase 5 | all 26 exit 0 | build-bundle, validate-template, validate-example, violations, conformance, setup-checks, setup-refs, root-resolution, init-prepare-interop, upgrade-path, path-containment, finding-closure, checkpoint-approval, tuning-merge, commit-coverage, domain-placeholders, setup-validator-definitions-root, agents-md, consumer-sweep, approval-lib, tools, approver, trust-root (23 s), site:build |
 | `npm run mutation:audit` | Phase 5 | exit 0, `0/248 rules undefended`, `mutation-audit: ok` | 3591 s; baseline unchanged, so `test/mutation-baseline.json` not edited |
+| `node test/run-trust-root-tests.mjs` | Review fix pass | exit 0, 62/62 | five cases added |
+| `node test/mutate-trust-root.mjs` | Review fix pass | exit 0: 39 mutants, 39 killed, 0 survived | |
+| `npm run build`; `npm run validate`; every `run:` in ci.yml | Review fix pass | all 26 exit 0 | same command list as Phase 5 |
+| `npm run mutation:audit` | Review fix pass | not re-run | it mutates only `errors.push(` sites; the fix pass changed none (trust-root.mjs has none; the rest is tests and CHANGELOG). Phase 5's 0/248 still describes the tree |
 | `git diff release/2.0.0 -- package.json` | RI1 | only `+trust-root:test` and `+trust-root:mutation` | `dependencies` unchanged |
 
 ## Dispatch Log

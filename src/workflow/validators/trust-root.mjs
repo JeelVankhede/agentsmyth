@@ -13,6 +13,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { devNull } from 'node:os';
 import { join } from 'node:path';
 import {
   APPROVERS_FILE,
@@ -34,11 +35,22 @@ const SIGNED_AFTER = 'this change came after a human signature';
 const INIT_FIX = 'agentsmyth approver init';
 const REWRITE_FIX = 'if you made this change, revert it. Replacing the trusted key needs a visible history rewrite.';
 
+// Three pieces of local state make git report a history no one else can see: replacement refs
+// (`git replace`), grafts (.git/info/grafts) and the commit-graph file. Each lives in .git/, is not
+// pushed, persists, and so would fool the human's own gate runs as well as an agent's. The trust root
+// reads the real objects only. Exported so the suite can check every switch is still present.
+export const GIT_SAFETY = Object.freeze({
+  args: Object.freeze(['-c', 'core.commitGraph=false']),
+  env: Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull }),
+});
+
 // Production runner. Arguments are always an array, never a shell string. stdout stays a Buffer so
 // blobs are read byte-exact.
 export function gitRunner(root) {
   return (args) => {
-    const r = spawnSync('git', args, { cwd: root, maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync('git', [...GIT_SAFETY.args, ...args], {
+      cwd: root, env: { ...process.env, ...GIT_SAFETY.env }, maxBuffer: 64 * 1024 * 1024,
+    });
     return { status: r.status ?? 1, stdout: r.stdout ?? Buffer.alloc(0) };
   };
 }
@@ -56,6 +68,7 @@ function blocked(rule, subject, fix, extra = {}) {
 }
 
 const shallowBlocked = () => blocked('shallow clone, trust root not in history', APPROVERS_FILE, 'git fetch --unshallow');
+const historyBlocked = (command) => blocked('could not read git history', `git ${command}`, 'run git fsck, then re-run the check');
 
 // ─── git reads ───────────────────────────────────────────────────────────────
 
@@ -207,14 +220,16 @@ function walk(root, git) {
   }
 
   const added = git(['log', '--full-history', '--diff-filter=A', '--topo-order', '--reverse', '--format=%H', 'HEAD', '--', APPROVERS_FILE]);
+  if (added.status !== 0) return historyBlocked('log');
   const rootCommit = out(added).split('\n')[0];
   if (!rootCommit) return shallowBlocked();
 
-  const commits = out(git(['rev-list', '--full-history', '--topo-order', '--reverse', 'HEAD', '--',
-    APPROVERS_FILE, APPROVERS_SIGNATURE_FILE])).split('\n').filter(Boolean);
+  const listed = git(['rev-list', '--full-history', '--topo-order', '--reverse', 'HEAD', '--',
+    APPROVERS_FILE, APPROVERS_SIGNATURE_FILE]);
+  if (listed.status !== 0) return historyBlocked('rev-list');
+  const commits = out(listed).split('\n').filter(Boolean);
 
-  // Every version checked so far, by content. A commit whose files match one of these is the same
-  // version: that is how a merge brings in a list verified on another branch.
+  // Every version checked so far, by content, with the approvers it lists.
   const verified = new Map();
   let reachedRoot = false;
   for (const commit of commits) {
@@ -222,10 +237,13 @@ function walk(root, git) {
     const list = blobAt(git, commit, APPROVERS_FILE);
     const sig = blobAt(git, commit, APPROVERS_SIGNATURE_FILE);
     if (list?.missing || sig?.missing) return shallowBlocked();
-    const parent = firstParent(git, commit);
-    const parentList = parent ? blobAt(git, parent, APPROVERS_FILE) : null;
-    const parentSig = parent ? blobAt(git, parent, APPROVERS_SIGNATURE_FILE) : null;
-    if (parentList?.missing || parentSig?.missing) return shallowBlocked();
+    const parentVersions = [];
+    for (const parent of parentsOf(git, commit)) {
+      const version = { list: blobAt(git, parent, APPROVERS_FILE), sig: blobAt(git, parent, APPROVERS_SIGNATURE_FILE) };
+      if (version.list?.missing || version.sig?.missing) return shallowBlocked();
+      parentVersions.push(version);
+    }
+    const { list: parentList = null, sig: parentSig = null } = parentVersions[0] ?? {};
 
     if (commit === rootCommit) {
       if (!list) return shallowBlocked();
@@ -238,12 +256,14 @@ function walk(root, git) {
     if (!list) {
       // Any parent, not just the first: a merge that drops a list only its second parent had (say
       // `git merge -s ours` of the branch holding the root) is a removal too.
-      const hadList = parentList ? true : otherParentsHaveList(git, commit);
-      if (hadList === null) return shallowBlocked();
-      if (!hadList) continue; // only a stray signature changed, with no list on any side
+      if (!parentVersions.some((v) => v.list)) continue; // only a stray signature changed, with no list on any side
       return stop(`${APPROVERS_FILE} at ${short}`, 'the key list was removed');
     }
-    if (verified.has(versionKey(list, sig))) continue;
+    // A merge that takes a parent's verified version unchanged: how a list verified on a feature
+    // branch arrives on main. Only a version one of this commit's own parents holds counts, never any
+    // version seen earlier, or restoring an old list would bring back a key a later version dropped.
+    const key = versionKey(list, sig);
+    if (verified.has(key) && parentVersions.some((v) => v.list && versionKey(v.list, v.sig) === key)) continue;
     if (!reachedRoot || !parentList) {
       return stop(`${APPROVERS_FILE} at ${short}`, 'a key list was added after the trust root',
         { expected: `the list first added at ${rootCommit.slice(0, 7)}`, actual: `a new list at ${short}` });
@@ -279,20 +299,9 @@ function walk(root, git) {
   return { state: 'trusted', commit: rootCommit, short: rootCommit.slice(0, 7), approvers: current };
 }
 
-function firstParent(git, commit) {
-  const r = git(['rev-parse', '--verify', '-q', `${commit}^1`]);
-  return r.status === 0 ? out(r) : null;
-}
-
-// True when a parent after the first holds the list, null when one of their objects is missing.
-function otherParentsHaveList(git, commit) {
-  const parents = out(git(['rev-list', '--parents', '-n', '1', commit])).split(/\s+/).slice(2);
-  for (const parent of parents) {
-    const list = blobAt(git, parent, APPROVERS_FILE);
-    if (list?.missing) return null;
-    if (list) return true;
-  }
-  return false;
+// The commit's parents, first parent first.
+function parentsOf(git, commit) {
+  return out(git(['rev-list', '--parents', '-n', '1', commit])).split(/\s+/).slice(1);
 }
 
 // ─── Gate side ───────────────────────────────────────────────────────────────

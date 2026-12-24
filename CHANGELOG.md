@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Node.js 24.8.0 or later is now required** (was 20). Signed human approval (WP-R28) verifies
   minisign 2.x post-quantum signatures (SLH-DSA-SHA2-128s), and Node's built-in crypto supports
   SLH-DSA only from 24.8.0. CI and release now run on Node 24.
+- **A repo with no approver key is BLOCKED where an approval is needed.** When an artifact reaching
+  the next phase declares a checkpoint (`brief-review`, `plan-review`, `ship-review` or one the repo
+  added), `check-lifecycle --phase` stops with `BLOCKED: no approver key in this repo` and the fix
+  `agentsmyth approver init`. Commits and checks that need no approval are unchanged.
+- **A repo with an approver key needs full git history.** Every gate reads the key list's history,
+  so in a shallow clone it stops with `BLOCKED: shallow clone, trust root not in history` and the fix
+  `git fetch --unshallow`. In CI, check out with full history (`actions/checkout` with
+  `fetch-depth: 0`). A repo with no key list is unaffected.
+- **`agentsmyth check` exits 3 or 2 for a trust-root refusal** (STOP for tampering, BLOCKED for a
+  setup problem) instead of 1, so hooks and CI can tell them apart.
 
 ### Added
 
@@ -33,6 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - You type the key id back to confirm. The command then writes `workflow/approvers.yaml`, signs
     it as `workflow/approvers.yaml.minisig2`, and commits only those two files. It never pushes.
   - 2.0.0 supports one approver per repo: a repo that already trusts a different key is refused.
+- Every gate checks the repo's trust root before anything else and prints which key it trusts:
+  `trust root <commit> · approvers: <key id> (<name>)`, or `trust root: none` when there is no key.
+  - The trusted keys are the ones in `workflow/approvers.yaml` as first committed, carried forward
+    only by versions each signed by a key the version before it lists. Merges, the staged copy and the
+    working-tree copy are checked the same way. A CRLF checkout verifies.
+  - A list that was changed without that signature, removed, added a second time, or restored to an
+    earlier version after a later one dropped its key stops with `STOP: human approval bypass
+    detected`, naming the commit and the expected and actual key.
+  - The check reads git's real objects only: replacement refs, grafts and the commit-graph file,
+    which can make local history differ from what anyone else sees, are ignored.
+  - An Ed25519 key list, or a Node.js without SLH-DSA, is BLOCKED with the fix.
 
 ## [1.1.1] - 2026-10-12
 

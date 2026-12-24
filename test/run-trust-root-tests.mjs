@@ -237,6 +237,65 @@ const sigPath = (repo) => join(repo, fx.SIG);
     r.state === 'trusted' && r.approvers[0].key_id === next.keyId, text(r));
 }
 
+{
+  // Review F2: restoring an earlier signed version must not bring back a key a later version dropped.
+  const { repo, key } = fx.keyedRepo();
+  const v1List = readFileSync(listPath(repo));
+  const v1Sig = readFileSync(sigPath(repo));
+  const next = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(next), key);
+  fx.commitAll(repo, 'v2 hands over to the next key');
+  writeFileSync(listPath(repo), v1List);
+  writeFileSync(sigPath(repo), v1Sig);
+  const rollback = fx.commitAll(repo, 'restore v1, signed by the dropped key');
+  const r = verifyAt(repo);
+  check('R5-rollback-to-dropped-key', 'restoring an earlier signed version, signed by a key the current version dropped, is STOP',
+    isStop(r) && text(r).includes(rollback.slice(0, 7)) && text(r).includes(`Expected: signed by ${next.keyId}`), text(r));
+}
+
+// ─── Review F1: local git state that rewrites history invisibly ───────────────
+{
+  // A replacement ref swaps the real root for one whose list the agent signed with its own key.
+  const { repo, root } = fx.keyedRepo();
+  const agent = fx.newKey();
+  const scratch = fx.newRepo();
+  fx.writeSignedList(scratch, fx.listText(agent, 'Agent'), agent);
+  fx.git(repo, 'checkout', '-q', '--detach', `${root}^`);
+  for (const f of [fx.LIST, fx.SIG]) writeFileSync(join(repo, f), readFileSync(join(scratch, f)));
+  const forged = fx.commitAll(repo, 'agentsmyth: add approver');
+  fx.git(repo, 'checkout', '-q', 'main');
+  fx.git(repo, 'replace', root, forged);
+  fx.git(repo, 'reset', '-q', '--hard');
+  const r = verifyAt(repo);
+  check('R3-replace-forgery', 'a git replace of the root by an agent-signed list is STOP, not trusted', isStop(r), text(r));
+}
+{
+  // A graft makes the agent's own self-signed commit look parentless, so it would read as the root.
+  const { repo } = fx.keyedRepo();
+  const agent = fx.newKey();
+  fx.writeSignedList(repo, fx.listText(agent, 'Agent'), agent);
+  const commit = fx.commitAll(repo, 'agent list');
+  writeFileSync(join(repo, '.git', 'info', 'grafts'), `${commit}\n`);
+  const r = verifyAt(repo);
+  check('R3-graft-forgery', 'a graft that hides the real root is STOP, not trusted', isStop(r), text(r));
+}
+{
+  const { args, env } = trust.GIT_SAFETY;
+  check('R3-git-safety-switches', 'every gate git call ignores replace refs, grafts and the commit-graph',
+    args.join(' ').includes('core.commitGraph=false') && env.GIT_NO_REPLACE_OBJECTS === '1' && typeof env.GIT_GRAFT_FILE === 'string' && env.GIT_GRAFT_FILE !== '',
+    JSON.stringify(trust.GIT_SAFETY));
+}
+
+// ─── Review F4: a git failure is not a shallow clone ─────────────────────────
+{
+  const { repo } = fx.keyedRepo();
+  const base = trust.gitRunner(repo);
+  const failing = (args) => (args[0] === 'rev-list' && args.includes('--full-history') ? { status: 128, stdout: Buffer.alloc(0) } : base(args));
+  const r = verifyAt(repo, failing);
+  check('R4-history-unreadable', 'a git history read that fails is BLOCKED naming the command, not reported as a shallow clone',
+    isBlocked(r) && text(r).includes('could not read git history') && text(r).includes('git rev-list') && !text(r).includes('shallow'), text(r));
+}
+
 // ─── R6: index and working tree ──────────────────────────────────────────────
 {
   const { repo } = fx.keyedRepo();
@@ -426,7 +485,8 @@ const sigPath = (repo) => join(repo, fx.SIG);
   const src = readFileSync(LIB, 'utf8');
   check('R10-no-copied-refusals', 'the module builds every refusal through approval.mjs, with no copied literal',
     !src.includes('STOP: human approval bypass detected') && !src.includes('BLOCKED:'));
-  check('R10-no-env', 'the module reads no environment variable (no bypass switch)', !/process\.env/.test(src));
+  // Passing the environment through to git is fine; reading a named variable would be a switch.
+  check('R10-no-env', 'the module reads no environment variable (no bypass switch)', !/process\.env\s*(\.|\[)/.test(src));
   const lib = readFileSync(join(dirname(LIB), 'approval.mjs'), 'utf8');
   check('RI2-approval-git-free', 'approval.mjs still imports no child_process', !lib.includes('child_process'));
 }
