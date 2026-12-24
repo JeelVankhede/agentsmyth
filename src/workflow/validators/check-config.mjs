@@ -12,7 +12,7 @@ import {
 } from './lib.mjs';
 import { enforceTrustRoot } from './trust-root.mjs';
 
-// WP-R28e: refuses (exit 3 or 2) on a broken trust root, otherwise prints the trust-root line.
+// Trust root: refuses (exit 3 or 2) on a broken trust root, otherwise prints the trust-root line.
 enforceTrustRoot({ root: repoRoot });
 
 const errors = [];

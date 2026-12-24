@@ -4,7 +4,7 @@
 // at the commit that first added it. That first version must be signed by a key it lists itself.
 // Every later version must be signed by a key listed in the version before it. The staged and
 // working-tree copies count as two more versions on top of HEAD. Anything else is tampering (STOP)
-// or a setup problem (BLOCKED), in WP-R28a's refusal format.
+// or a setup problem (BLOCKED), in approval.mjs's refusal format.
 //
 // Kept apart from approval.mjs, which must stay free of git and of lib.mjs so `agentsmyth approve`
 // can load it anywhere. This module runs git, read-only, through a runner passed in by the caller.
@@ -298,7 +298,7 @@ export function enforceTrustRoot(options) {
   return result;
 }
 
-// The refusal for an approval that is needed in a repo with no key (WP-R28 R10).
+// The refusal for an approval that is needed in a repo with no key.
 export const NO_KEY_REFUSAL = Object.freeze({ kind: 'blocked', rule: 'no approver key in this repo', subject: APPROVERS_FILE, fix: INIT_FIX });
 
 // Test seam: forget memoised results between in-process cases.

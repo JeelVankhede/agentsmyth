@@ -28,7 +28,7 @@ const slugArgIdx = args.indexOf('--slug');
 const targetPhase = phaseArgIdx !== -1 ? args[phaseArgIdx + 1] : null;
 const targetSlug = slugArgIdx !== -1 ? args[slugArgIdx + 1] : null;
 
-// WP-R28e: which approver keys this repo trusts, read from git history. Refuses (exit 3 or 2) on a
+// Trust root: which approver keys this repo trusts, read from git history. Refuses (exit 3 or 2) on a
 // broken trust root before either mode runs, and otherwise prints the trust-root line.
 const trustRoot = enforceTrustRoot({ root: repoRoot });
 

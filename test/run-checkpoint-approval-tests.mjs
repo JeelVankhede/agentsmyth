@@ -13,26 +13,33 @@
 // prose (its "## Approval" section) before this check existed and was not sufficient on its own
 // to prevent the violation — this suite exercises the mechanical, hard-blocking backstop.
 //
-// AGENTSMYTH_WF is used (not --dir, which check-lifecycle.mjs's --phase mode does not support)
-// to point the gate at each fixture's own artifacts/ tree, one whole-process invocation per case.
+// Each fixture's artifacts/ tree is copied into workflow/ of a temporary repo that has a signed
+// approver key list, one whole-process invocation per case. Since WP-R28e the gate BLOCKs any
+// checkpoint in a repo with no key, so the fixtures can no longer run against this repo's own git
+// root, which has none. The gate offers no switch to skip the trust root, by design, so a real
+// keyed repo is the only way to reach the section checks below it.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
+import * as keyed from './fixtures/keyed-repo.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
 const validator = join(repoRoot, 'src', 'workflow', 'validators', 'check-lifecycle.mjs');
 
-function runGate(fixtureDir) {
+// `withKey: false` runs the same fixture in a repo with no approver key.
+function runGate(fixtureDir, { withKey = true } = {}) {
+  const repo = withKey ? keyed.keyedRepo().repo : keyed.newRepo();
+  cpSync(join(__dirname, 'fixtures', 'checkpoint-approval', fixtureDir), join(repo, 'workflow'), { recursive: true });
   return spawnSync(
     process.execPath,
     [validator, '--phase', 'plan', '--slug', 'checkpoint-test'],
     {
-      cwd: repoRoot,
+      cwd: repo,
       encoding: 'utf8',
-      env: { ...process.env, AGENTSMYTH_WF: join('test', 'fixtures', 'checkpoint-approval', fixtureDir) },
+      env: { ...process.env, AGENTSMYTH_HOME: join(repoRoot, 'src', 'workflow') },
     }
   );
 }
@@ -88,14 +95,26 @@ const cases = [
     expectRejected: true,
     expectMessage: 'checkpoint-test-v1.md:',
   },
+  // WP-R28e: the same approved brief in a repo with no approver key. A checkpoint needs a human
+  // approval, and without a key there can be none, so the gate BLOCKs (exit 2) before the section is
+  // even read.
+  {
+    id: 'no-approver-key',
+    description: 'An approved checkpoint in a repo with no approver key is BLOCKED with the init fix',
+    fixtureDir: 'valid',
+    withKey: false,
+    expectRejected: true,
+    expectStatus: 2,
+    expectMessage: 'BLOCKED: no approver key in this repo',
+  },
 ];
 
 let passed = 0;
 let gaps = 0;
 
 for (const testCase of cases) {
-  const result = runGate(testCase.fixtureDir);
-  const rejected = result.status !== 0;
+  const result = runGate(testCase.fixtureDir, { withKey: testCase.withKey ?? true });
+  const rejected = result.status !== 0 && (testCase.expectStatus === undefined || result.status === testCase.expectStatus);
   // Rejecting is not enough: the case must reject for the rule it names. Without this, one broad
   // rule can satisfy every negative fixture and the specific rules underneath keep passing after
   // they regress — the failure the violations suite already guards against by the same means.
@@ -269,6 +288,7 @@ const realDefs = join(repoRoot, 'src', 'workflow');
 for (const dir of scratchDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
 }
+keyed.cleanup();
 
 const total = cases.length + scratchPassed + scratchGaps;
 console.log(`\n${passed + scratchPassed}/${total} check-lifecycle phase-gate cases correct`);
