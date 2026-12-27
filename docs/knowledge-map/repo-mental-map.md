@@ -50,6 +50,8 @@ planning history is not retained in the repo.
 | `src/assets/` | Static package payload (adapters copy + placeholder configs + AGENTS.md) |
 | `scripts/build-bundle.mjs` | Compiles `src/workflow/` + `src/setup/` → `dist/` bundles |
 | `bin/agentsmyth.mjs` | The CLI — `prepare` expands the bundle to `~/.agentsmyth/` (global-only, no repo write); `init` copies payload into `.agentsmyth/` and links the repo to the global install (auto-running `prepare` first if needed); `upgrade` brings an already-set-up repo current via key-level deltas against `workflow/provenance.yaml`, with `--dry-run` to preview and `--baseline` to re-record the current files as the baseline; `check` and `doctor` report |
+| `bin/cli.mjs` | The package's entry point (`bin` in `package.json`): sends 2.0.0 commands to `bin/lib/`, everything else to `bin/agentsmyth.mjs` |
+| `bin/lib/` | `agentsmyth verify` (`verify.mjs`) and the library later pieces reuse: `command.mjs` runs one command with no shell, `config.mjs` finds and checks `verification.yaml`, `yaml.mjs` and `schema.mjs` read and check it without `lib.mjs` |
 | `src/adapters/*/global-gate.md` | Token-free global gate templates installed by `prepare` to tool-native global paths |
 | `workflow/config/` | This repo's own per-repo lifecycle config (not shipped) |
 | `workflow/artifacts/` | This repo's dogfood lifecycle artifacts (not shipped) |
@@ -84,6 +86,12 @@ npm run validate
 
 # negative test suite — each fixture must be rejected by check-artifacts
 npm run violations:test
+
+# the repo's own checks from workflow/config/verification.yaml, run by code (2.0.0)
+node bin/cli.mjs verify
+
+# the agentsmyth verify suite (runs on Linux, macOS and Windows in CI)
+npm run verify:test
 
 # individual dev validators (AGENTSMYTH_WF=src/workflow points them at source)
 AGENTSMYTH_WF=src/workflow node src/workflow/validators/check-starter-blocks.mjs

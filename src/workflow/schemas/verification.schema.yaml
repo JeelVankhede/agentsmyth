@@ -6,13 +6,7 @@ additionalProperties: false
 required:
   - version
   - kind
-  - evidence_types
   - commands
-  - command_policy
-  - manual_qa
-  - generated_output
-  - skipped_checks
-  - outcomes
 properties:
   version:
     const: 1
@@ -39,9 +33,6 @@ properties:
       required:
         - id
         - command
-        - cwd
-        - required
-        - phases
       properties:
         id:
           type: string
@@ -68,7 +59,6 @@ properties:
         env:
           type: object
           additionalProperties:
-            x_enforcement: warn-until-1.2.0
             type: string
         timeout_seconds:
           type: integer
