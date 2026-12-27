@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 
 export const TAIL_LINES = 60;
+// setTimeout's limit: a longer delay overflows and fires at once (WP-R31l review F1).
+const MAX_DELAY_MS = 2147483647;
 
 // ── Words ──────────────────────────────────────────────────────────────────
 
@@ -177,6 +179,10 @@ function envValue(env, name, platform) {
 
 const live = new Set();
 
+function removeOutput(dir) {
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* already gone */ }
+}
+
 function endTree(pid, platform) {
   if (platform === 'win32') {
     const [file, args] = killTreeArgs(pid, { platform });
@@ -188,9 +194,12 @@ function endTree(pid, platform) {
   try { process.kill(-pid, 'SIGKILL'); } catch { /* nothing left */ }
 }
 
-// Ends every command still running. verify.mjs calls it on Ctrl-C.
+// Ends every command still running and removes its output file. verify.mjs calls it on Ctrl-C.
 export function endAll() {
-  for (const { pid, platform } of live) endTree(pid, platform);
+  for (const { pid, platform, outDir } of live) {
+    endTree(pid, platform);
+    removeOutput(outDir);
+  }
   live.clear();
 }
 
@@ -206,15 +215,26 @@ export async function runCommand(line, { cwd = process.cwd(), env = {}, seconds 
   const parsed = parseCommand(line);
   if (parsed.refused) return { status: 'refused', code: null, seconds: 0, tail: '', reason: refusalMessage(null, parsed.refused) };
 
-  let cwdOk = false;
-  try { cwdOk = statSync(cwd).isDirectory(); } catch { /* reported below */ }
-  if (!cwdOk) return { status: 'fail', code: null, seconds: 0, tail: `agentsmyth: the working folder "${cwd}" does not exist.`, reason: 'no cwd' };
+  let cwdStat = null;
+  try { cwdStat = statSync(cwd); } catch { /* reported below */ }
+  if (!cwdStat || !cwdStat.isDirectory()) {
+    const what = cwdStat ? 'is not a folder' : 'does not exist';
+    return { status: 'fail', code: null, seconds: 0, tail: `agentsmyth: the working folder "${cwd}" ${what}.`, reason: 'no cwd' };
+  }
 
   const childEnv = commandEnv(baseEnv, env, { platform });
   const program = findProgram(parsed.argv[0], {
     platform, cwd, PATH: envValue(childEnv, 'PATH', platform) ?? '', PATHEXT: envValue(childEnv, 'PATHEXT', platform),
   });
   if (!program) {
+    // A path that names a file which can't be run is there, so it is not "not found".
+    if (platform !== 'win32' && parsed.argv[0].includes('/')) {
+      try {
+        if (statSync(posix.resolve(cwd, parsed.argv[0])).isFile()) {
+          return { status: 'fail', code: null, seconds: 0, tail: `agentsmyth: "${parsed.argv[0]}" is not executable.`, reason: 'not executable' };
+        }
+      } catch { /* missing: not found */ }
+    }
     return { status: 'not-found', code: null, seconds: 0, tail: `agentsmyth: "${parsed.argv[0]}" was not found.`, reason: 'not found' };
   }
   let argv = [program, ...parsed.argv.slice(1)];
@@ -246,12 +266,12 @@ export async function runCommand(line, { cwd = process.cwd(), env = {}, seconds 
       resolve({ code: null });
       return;
     }
-    const entry = { pid: child.pid, platform };
+    const entry = { pid: child.pid, platform, outDir };
     if (child.pid) live.add(entry);
     const timer = setTimeout(() => {
       timedOut = true;
       endTree(child.pid, platform);
-    }, Math.max(1, seconds) * 1000);
+    }, Math.min(Math.max(1, seconds) * 1000, MAX_DELAY_MS));
     child.on('error', (err) => {
       clearTimeout(timer);
       startError = err;
@@ -270,7 +290,7 @@ export async function runCommand(line, { cwd = process.cwd(), env = {}, seconds 
   closeSync(fd);
   let output = '';
   try { output = readFileSync(outPath, 'utf8'); } catch { /* no output */ }
-  rmSync(outDir, { recursive: true, force: true });
+  removeOutput(outDir);
   const secs = Math.round(Number(process.hrtime.bigint() - started) / 1e8) / 10;
   const tail = lastLines(output, TAIL_LINES);
 

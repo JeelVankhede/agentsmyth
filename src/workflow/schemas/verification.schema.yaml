@@ -63,6 +63,8 @@ properties:
         timeout_seconds:
           type: integer
           minimum: 1
+          # The longest delay a timer can hold (about 24.8 days); beyond it Node fires at once.
+          maximum: 2147483
   command_policy:
     type: object
     additionalProperties: false

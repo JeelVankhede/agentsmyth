@@ -165,7 +165,7 @@ const SCRIPTS = {
   'mark.mjs': "import { writeFileSync } from 'node:fs';\nwriteFileSync('wrapped.json', JSON.stringify(process.argv.slice(2)));\n",
   // A test suite that builds a scratch git repo of its own, the way agentsmyth's suites do.
   'scratch-suite.mjs': [
-    "import { mkdtempSync, writeFileSync } from 'node:fs';",
+    "import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';",
     "import { tmpdir } from 'node:os';",
     "import { join } from 'node:path';",
     "import { spawnSync } from 'node:child_process';",
@@ -175,6 +175,7 @@ const SCRIPTS = {
     "writeFileSync(join(d, 'x.txt'), 'x');",
     "run(['add', 'x.txt']);",
     "const c = run(['-c', 'user.email=s@s', '-c', 'user.name=s', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'scratch']);",
+    "rmSync(d, { recursive: true, force: true });",
     'process.exit(c.status ?? 1);',
   ].join('\n') + '\n',
   'inner.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert';\ntest('fails', () => assert.equal(1, 2));\n",
@@ -455,8 +456,9 @@ await t('R4-subdirectory', 'run from a subdirectory, the config and cwd "." are 
   const sub = join(dir, 'a', 'b');
   mkdirSync(sub, { recursive: true });
   const r = verify(sub, ['--json']);
-  return r.code === 0 && existsSync(join(dir, 'cwd.txt')) && realpathSync(readFileSync(join(dir, 'cwd.txt'), 'utf8')) === dir
-    || `exit ${r.code}`;
+  // realpathSync.native expands Windows short names (RUNNER~1), which the JS realpath doesn't.
+  return r.code === 0 && existsSync(join(dir, 'cwd.txt'))
+    && realpathSync.native(readFileSync(join(dir, 'cwd.txt'), 'utf8')) === realpathSync.native(dir) || `exit ${r.code}`;
 });
 
 await t('R4-polyrepo-member', 'a polyrepo member reads the config at workspace_root and runs at its own top level', () => {
@@ -502,6 +504,46 @@ await t('R3-missing-cwd', 'a working folder that does not exist is a failure tha
   const r = verify(dir, ['--json']);
   const res = r.json?.results?.[0];
   return r.code === 1 && res?.status === 'fail' && res.tail.includes('no-such-folder') && res.tail.includes('does not exist') || `exit ${r.code} ${JSON.stringify(res)}`;
+});
+
+await t('R3-cwd-is-file', 'a cwd that names a file is a failure that says it is not a folder', () => {
+  const dir = repo('r3-cwdfile', { config: cfg([{ id: 'lost', command: 'node pass.mjs', cwd: 'pass.mjs' }]) });
+  const r = verify(dir, ['--json']);
+  const res = r.json?.results?.[0];
+  return r.code === 1 && res?.status === 'fail' && res.tail.includes('is not a folder') || `exit ${r.code} ${JSON.stringify(res)}`;
+});
+
+await t('R11-not-executable', 'a program that exists but cannot be run is a failure, not "not found"', () => {
+  const dir = repo('r11-noexec', { config: cfg([{ id: 'noexec', command: './noexec.sh' }]), files: { 'noexec.sh': '#!/bin/sh\nexit 0\n' } });
+  const r = verify(dir, ['--json']);
+  const res = r.json?.results?.[0];
+  return r.code === 1 && res?.status === 'fail' && res.tail.includes('is not executable') || `exit ${r.code} ${JSON.stringify(res)}`;
+}, { skipWhen: IS_WIN, skipReason: 'Windows has no execute permission bit' });
+
+await t('RI7-npm-through-verify', 'npm runs through verify (on Windows, the .cmd route through cmd.exe)', () => {
+  const dir = repo('ri7-npm', { config: cfg([{ id: 'npm', command: 'npm --version' }]) });
+  const r = verify(dir, ['--json']);
+  const res = r.json?.results?.[0];
+  return r.code === 0 && res?.status === 'pass' && /^\d+\.\d+\.\d+/m.test(res.tail) || `exit ${r.code} ${JSON.stringify(res)}`;
+});
+
+await t('R10-limit-too-long', 'a timeout_seconds past the timer limit is a config error naming it', () => {
+  const dir = repo('r10-max', { config: cfg([{ id: 'long', command: 'node pass.mjs', timeout: 3000000 }]) });
+  const r = verify(dir);
+  return r.code === 2 && r.out.includes(COPY.invalid) && r.out.includes('timeout_seconds') || `exit ${r.code}`;
+});
+
+await t('R10-longest-limit', 'the longest allowed timeout_seconds does not time out a short command', () => {
+  const dir = repo('r10-longest', { config: cfg([{ id: 'long', command: 'node -e "setTimeout(() => {}, 300)"', timeout: 2147483 }]) });
+  const r = verify(dir, ['--json']);
+  return r.code === 0 && statusOf(r.json, 'long') === 'pass' || `exit ${r.code} ${statusOf(r.json, 'long')}`;
+});
+
+await t('R10-library-limit', 'runCommand caps a longer limit instead of firing at once', async () => {
+  const { runCommand } = await lib('command.mjs');
+  const dir = repo('r10-lib');
+  const r = await runCommand('node -e "setTimeout(() => {}, 300)"', { cwd: dir, seconds: 3000000 });
+  return r.status === 'pass' || JSON.stringify(r);
 });
 
 const REFUSALS = [
@@ -665,9 +707,12 @@ await t('R9-commit-hook', 'a scratch-repo suite run by verify in a pre-commit ho
   write(dir, '.git/hooks/pre-commit', `#!/bin/sh\nexec "${fwd(process.execPath)}" "${fwd(CLI)}" verify\n`);
   spawnSync('chmod', ['+x', join(dir, '.git', 'hooks', 'pre-commit')]);
   appendFileSync(join(dir, 'a.txt'), 'two\n');
-  const c = git(dir, [...id, 'commit', '-qam', 'two']);
+  const tmp = scratch('r9-hook-tmp');
+  const c = git(dir, [...id, 'commit', '-qam', 'two'], { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp });
   const count = git(dir, ['rev-list', '--count', 'HEAD']).stdout.trim();
-  return c.status === 0 && count === '2' || `commit exit ${c.status}, ${count} commits: ${(c.stderr || '').trim().split('\n')[0]}`;
+  const left = readdirSync(tmp).filter((n) => n.startsWith('am-verify-inner-') || n.startsWith('agentsmyth-run-'));
+  return c.status === 0 && count === '2' && left.length === 0
+    || `commit exit ${c.status}, ${count} commits, ${left.length} temp folder(s) left: ${(c.stderr || '').trim().split('\n')[0]}`;
 });
 
 // ── R10: time ────────────────────────────────────────────────────────────────
@@ -695,7 +740,8 @@ await t('E1-ctrl-c', 'Ctrl-C ends the running command and verify exits 130', asy
   const dir = repo('e1-sigint', { config: cfg([{ id: 'slow', command: 'node sleep.mjs slow', timeout: 60 }]) });
   const pidFile = join(dir, 'slow.pid');
   pidFiles.push(pidFile);
-  const child = spawn(process.execPath, [CLI, 'verify'], { cwd: dir, stdio: 'ignore' });
+  const tmp = scratch('e1-sigint-tmp');
+  const child = spawn(process.execPath, [CLI, 'verify'], { cwd: dir, stdio: 'ignore', env: { ...process.env, TMPDIR: tmp } });
   const closed = new Promise((r) => { child.on('close', (code, signal) => r({ code, signal })); child.on('error', () => r({ code: -1 })); });
   const end = Date.now() + 15000;
   while (!existsSync(pidFile) && Date.now() < end) await sleep(100);
@@ -703,7 +749,9 @@ await t('E1-ctrl-c', 'Ctrl-C ends the running command and verify exits 130', asy
   const pid = Number(readFileSync(pidFile, 'utf8'));
   child.kill('SIGINT');
   const { code } = await closed;
-  return code === 130 && await eventuallyDead(pid) || `exit ${code}, pid ${pid} alive ${alive(pid)}`;
+  const leftover = readdirSync(tmp).filter((n) => n.startsWith('agentsmyth-run-'));
+  return code === 130 && await eventuallyDead(pid) && leftover.length === 0
+    || `exit ${code}, pid ${pid} alive ${alive(pid)}, output folders left ${leftover.length}`;
 }, { skipWhen: IS_WIN, skipReason: 'a signal sent with kill() is not a console Ctrl-C on Windows' });
 
 // ── R7, R11 (C14) ────────────────────────────────────────────────────────────

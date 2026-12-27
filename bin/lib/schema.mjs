@@ -9,7 +9,7 @@
 
 const ANNOTATIONS = new Set(['$schema', '$id', 'title', 'description', '$comment', '$defs']);
 const KEYWORDS = new Set(['type', 'const', 'enum', 'required', 'properties', 'additionalProperties', 'items',
-  'uniqueItems', 'minimum', 'minItems', '$ref']);
+  'uniqueItems', 'minimum', 'maximum', 'minItems', '$ref']);
 
 const TYPE_WORDS = { object: 'a mapping', array: 'a list', string: 'text', boolean: 'true or false', integer: 'a whole number', number: 'a number' };
 
@@ -39,6 +39,9 @@ function check(value, schema, root, path, errors) {
   }
   if (schema.minimum !== undefined && typeof value === 'number' && value < schema.minimum) {
     errors.push(`${label(path)} must be at least ${schema.minimum}`);
+  }
+  if (schema.maximum !== undefined && typeof value === 'number' && value > schema.maximum) {
+    errors.push(`${label(path)} must be at most ${schema.maximum}`);
   }
   if (Array.isArray(value)) {
     if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${label(path)} needs at least ${schema.minItems} item(s)`);

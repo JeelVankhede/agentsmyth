@@ -63,7 +63,7 @@ orchestration:
 - `bin/lib/yaml.mjs` — new reader: YAML 1.2 core as `yaml` reads it, or a refusal naming the line — IDs: R6
 - `bin/lib/schema.mjs` — new checker for exactly the schema keywords in use; throws on any other; messages name paths, never values — IDs: RI1, R5
 - `bin/lib/config.mjs` — new: `resolveRoots` (fifth root-resolution copy), `loadConfig` (read, check, defaults, the four extra errors, A3 copy) — IDs: R4, R5, RI1
-- `src/workflow/schemas/verification.schema.yaml` — `required` is `version, kind, commands` and `id, command`; the `env` `warn-until-1.2.0` marker is gone — IDs: R5
+- `src/workflow/schemas/verification.schema.yaml` — `required` is `version, kind, commands` and `id, command`; the `env` `warn-until-1.2.0` marker is gone; a `src/workflow/` change, so `npm run build` regenerated `dist/`, `validators/` and `workflow/schemas/` (gitignored) — IDs: R5, RI3
 - `package.json` — `files` gains `src/workflow/schemas/` — IDs: R5
 - `test/run-root-resolution-drift-tests.mjs` — `bin/lib/config.mjs` joins every agreement scenario — IDs: RI2
 - `bin/lib/command.mjs` — new: `parseCommand`, `refusalMessage`, `findProgram`, `buildSpawn`, `killTreeArgs`, `commandEnv`, `runCommand`, `endAll` — IDs: R3, R8, R9, R10, RI7
@@ -77,6 +77,11 @@ orchestration:
 - `CHANGELOG.md` — `## [2.0.0] - Unreleased`: `verify`, the new entry point, the relaxed `required`, two breaking changes (`env` text, no shell), known limits — IDs: RI4
 - `CLAUDE.md` — fast-map row for `bin/cli.mjs`/`bin/lib/`; finish-checklist line for `verify:test` — IDs: RI9
 - `docs/knowledge-map/repo-mental-map.md` — Key Paths rows for `bin/cli.mjs` and `bin/lib/`; verify commands under Verification Defaults — IDs: RI9
+- Review fix pass (F1–F6 of `workflow/artifacts/reviews/wp-r31l-checks-run-by-code-v1.md`):
+  - `bin/lib/command.mjs` — timer delay capped at 2,147,483,647 ms (F1); a found-but-not-executable path is `fail` "is not executable" (F4); a `cwd` that is a file says "is not a folder" (F5); each run's output folder is tracked and removed by `endAll()` on Ctrl-C (F6) — IDs: R10, R11, R3
+  - `bin/lib/schema.mjs` — supports `maximum` (F1) — IDs: R5
+  - `src/workflow/schemas/verification.schema.yaml` — `timeout_seconds` gains `maximum: 2147483` (F1) — IDs: R5, R10
+  - `test/run-verify-tests.mjs` — six new checks (`R3-cwd-is-file`, `R11-not-executable`, `RI7-npm-through-verify`, `R10-limit-too-long`, `R10-longest-limit`, `R10-library-limit`); `R4-subdirectory` compares with `realpathSync.native` (F3); `E1-ctrl-c` and `R9-commit-hook` assert no output or inner-repo folder is left; `scratch-suite.mjs` removes its repo (F6) — IDs: R14, RI7
 - `test/fixtures/verify/yaml-forms.json` — 16 more edge forms (folded and kept blocks, unindented lists of maps, `__proto__` and number keys, flow trailing comma, escapes), 80 in all — IDs: R6
 - `package-lock.json` — the root `bin` entry follows `package.json`; and the `yaml` 2.9.1 entry (`"dev": true`), plus npm correcting the lockfile's own stale root `version` from 1.0.1 to 1.1.1 to match `package.json` — IDs: RI6
 
@@ -194,6 +199,17 @@ words: {"argv":["node","-e","a \"b\" c","x\\y"]}
 agentsmyth verify: every required check passed.
 ```
 
+### Review fix pass (2026-12-27)
+
+The user approved a fix pass for review findings F1–F6 ("Yes"). The pass is within Phase 5/6/1's Touches (`bin/lib/`, the schema, the suite).
+
+- F1: `runCommand` caps the timer at 2,147,483,647 ms. The schema's `timeout_seconds` gets `maximum: 2147483`, which `schema.mjs` now supports and `lib.mjs` and `check-schema-keywords` already did.
+- F2: `RI7-npm-through-verify` runs `npm --version` through `verify` on every system. On Windows that exercises the `.cmd` route via `cmd.exe` for real.
+- F3: `R4-subdirectory` compares with `realpathSync.native`, which expands Windows short names.
+- F4/F5: the messages now say what is wrong ("is not executable", "is not a folder"), and neither case is `not-found`.
+- F6: `endAll()` removes each live command's output folder. The suite's inner scratch repo removes itself. Two checks assert that no such folder is left.
+- Failed-before evidence: with the `bin/lib/` and schema changes stashed and the build redone, the suite failed exactly the five new checks that test this code: `R3-cwd-is-file`, `R11-not-executable`, `R10-limit-too-long`, `R10-library-limit`, and `E1-ctrl-c` with "output folders left 1". `RI7-npm-through-verify` and the native-realpath comparison pass on macOS either way; they exist for the Windows run. The changes were restored with `git stash pop` and rebuilt.
+
 ## Verification Items
 
 | Manifest ID | Verification target | Expected result |
@@ -232,6 +248,10 @@ agentsmyth verify: every required check passed.
 | `node bin/cli.mjs verify` (this repo) | Phase 8, dogfood | pass (exit 0) | `validate` 1.3s, `violations-test` 11.7s |
 | `node -p "'dependencies' in require('./package.json')"` | Phase 8, R15 | pass | `false` |
 | Windows and Node 20 behavior | RI5, RI7, R9 | **not run (Ship-owned)** | No Windows machine or Node 20 here (Node 24.11 local). First proof is the PR's `verify` job. Risk: RI7's `.cmd` route and taskkill, and T7 on Node 20, are unproven until then. Blocks Ship, not Review. |
+| `npm run verify:test` on pre-fix code (stash of `bin/lib`, schema) | Review fix pass | fail, as required | 5 checks failed: R3-cwd-is-file, R11-not-executable, R10-limit-too-long, R10-library-limit, E1-ctrl-c |
+| `npm run validate` + 16 existing suites + `verify:test` (after fix pass, after `npm run build`) | Review fix pass | **all 18 exit 0** | verify 87/87; conformance 57/57; finding-closure 53/53 |
+| `node bin/cli.mjs verify` (this repo) | Review fix pass | pass (exit 0) | |
+| temp-folder count around one suite run | F6 | pass | `agentsmyth-run-*` + `am-verify-inner-*`: 13 before, 13 after (the 13 are from earlier runs) |
 | `npm run validate` and the 16 existing `:test` suites | Phase 2, R1 | 15 pass; `conformance:test` and `finding-closure:test` exit 1 | Only `r22-every-suite-runs-in-ci` and F1.2, which depends on it, fail. Both clear when Phase 7 wires `verify:test` into CI. |
 
 Phase 1 output for the four page cases, before any `bin/` change (R15's "failed before"):
