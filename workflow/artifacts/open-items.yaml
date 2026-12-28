@@ -281,3 +281,45 @@ items:
     next_action: "Two lifecycle enum gaps carried from WP-R18 and still open. `council.cap_source` has no value for a cap the USER raised mid-session — only `configured` and `council-default` exist. `finding-quality.closed_in_phase` has no member for work that returns to Build: WP-R25's Phase 8 was exactly that shape (a Build-phase remediation pass after Review) and had to record `review`, which the schema's own description permits but describes as the exception."
     status: open
     first_seen_run: wp-r25-prerelease-hardening-v1
+  - id: OI-122
+    source: follow-up
+    owner: user
+    next_action: "Update the Notion WP-R31l page: it still says commands run \"through the shell\". The user's Think decision (brief Q1, workflow/artifacts/briefs/wp-r31l-checks-run-by-code-v1.md) replaced that with no shell: each command is one program plus its arguments, the verdict is that program's exit code, and shell syntax is refused with exit 2."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-123
+    source: follow-up
+    owner: workflow owner
+    next_action: "A quoted `workspace_root` in repo-profile.yaml keeps its quotes in all five root-resolution copies (lib.mjs, the hooks, bin/lib/config.mjs and the rest the drift test lists), because each reads it by pattern. Fix all five together so the value is read as YAML, and add a quoted value to test/run-root-resolution-drift-tests.mjs. Found by WP-R31l's R4 polyrepo fixture, which now writes it unquoted."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-124
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31w: point the git hooks at bin/cli.mjs. `node bin/agentsmyth.mjs verify` prints \"Unknown command\" because 2.0.0 commands are routed only by bin/cli.mjs (the package `bin` since WP-R31l)."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-125
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31x: on upgrade, detect verification.yaml entries that 2.0.0 now refuses — non-text `env` values (the old warn-until-1.2.0 rule is now enforced) and shell syntax in `command` (pipes, ||, &&, ;, redirects, $ and the rest bin/lib/command.mjs refuses) — and raise reconcile items in pending-setup.yaml instead of leaving `agentsmyth verify` to exit 2 on the first run."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-126
+    source: follow-up
+    owner: workflow owner
+    next_action: "Add a phase-gating rule to the plan template and lifecycle-plan skill: each phase's exit checks must be passable with only that phase's and earlier phases' work; a new test suite is wired into CI and conformance in the phase that adds it. WP-R31l's plan added verify:test in Phase 1 but wired it in Phase 7, leaving conformance r22 and finding-closure F1.2 red for six phases, and gated Phases 4-5 on a CLI Phase 6 built."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-127
+    source: follow-up
+    owner: workflow owner
+    next_action: "GitHub Actions warns that actions/checkout@v4 and actions/setup-node@v4 target the deprecated Node 20 action runtime and are being forced onto Node 24 (PR #81, run 52252253983). Move both to majors that run on Node 24 in ci.yml and release.yml, keeping each job's own `node-version: '20'` (the engines floor)."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-128
+    source: follow-up
+    owner: workflow owner
+    next_action: "Check whether the other suites leak temp folders on every run: about 200 agentsmyth-lift-*, agentsmyth-write-*, agentsmyth-contain-*, agentsmyth-emptybundle-* and agentsmyth-mutation-* folders sit in the macOS temp folder. Run each suite once and compare counts before and after; fix any suite that leaves folders. verify:test itself leaves none (6 before, 6 after a full run on 2026-12-28)."
+    status: open
+    first_seen_run: wp-r31l-checks-run-by-code-v1
