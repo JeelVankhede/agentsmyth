@@ -281,12 +281,6 @@ items:
     next_action: "Two lifecycle enum gaps carried from WP-R18 and still open. `council.cap_source` has no value for a cap the USER raised mid-session — only `configured` and `council-default` exist. `finding-quality.closed_in_phase` has no member for work that returns to Build: WP-R25's Phase 8 was exactly that shape (a Build-phase remediation pass after Review) and had to record `review`, which the schema's own description permits but describes as the exception."
     status: open
     first_seen_run: wp-r25-prerelease-hardening-v1
-  - id: OI-122
-    source: follow-up
-    owner: user
-    next_action: "Update the Notion WP-R31l page: it still says commands run \"through the shell\". The user's Think decision (brief Q1, workflow/artifacts/briefs/wp-r31l-checks-run-by-code-v1.md) replaced that with no shell: each command is one program plus its arguments, the verdict is that program's exit code, and shell syntax is refused with exit 2."
-    status: open
-    first_seen_run: wp-r31l-checks-run-by-code-v1
   - id: OI-123
     source: follow-up
     owner: workflow owner
