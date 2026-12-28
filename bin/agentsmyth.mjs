@@ -57,6 +57,7 @@ if (!command || command === 'help') {
   console.log('  upgrade  Bring an already-set-up repository current with this version');
   console.log('  prepare  Install/refresh the global lifecycle definitions (~/.agentsmyth/)');
   console.log('  check    Run the lifecycle phase gate validator');
+  console.log('  verify   Run the repository\'s own checks (workflow/config/verification.yaml)');
   console.log('  doctor   Diagnose agentsmyth installation (not yet implemented)');
   console.log('');
   console.log('Flags:');
@@ -76,7 +77,7 @@ if (!command || command === 'help') {
 // (definitions_root in repo-profile.yaml -> AGENTSMYTH_HOME -> repo-local workflow/), plus a
 // final fallback to pkgRoot/src/workflow/ for the dev/source-repo case (pkgRoot IS the repo
 // root there, so src/workflow/validators/ exists directly — never true for a real npm install,
-// since package.json's "files" field never ships src/workflow/). Shared by every `--<mode>` of
+// since package.json's "files" field never ships src/workflow/validators/). Shared by every `--<mode>` of
 // the `check` command so each new validator (check-lifecycle.mjs, check-commit-coverage.mjs, ...)
 // gets the same resolution instead of re-deriving it.
 function resolveValidator(checkRoot, profilePath, validatorFilename) {
@@ -99,7 +100,7 @@ function resolveValidator(checkRoot, profilePath, validatorFilename) {
   // Guarded so it can never fire for a consumer. It requires the resolved repo root and the
   // package root to be the same directory AND that directory to contain the validator under
   // `src/workflow/`, which is true only in a checkout of this repository: package.json's `files`
-  // never ships `src/workflow/`, so an installed copy has nothing at that path, and an install is
+  // never ships `src/workflow/validators/`, so an installed copy has nothing at that path, and an install is
   // in node_modules or an npx cache rather than at the repo root being checked.
   const sourceCopy = join(pkgRoot, 'src', 'workflow', 'validators', validatorFilename);
   const isSourceRepo = resolve(checkRoot) === resolve(pkgRoot) && existsSync(sourceCopy);

@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - Unreleased
+
+### Added
+
+- `agentsmyth verify [--json]` runs the commands in `workflow/config/verification.yaml` itself and
+  decides pass or fail by their exit codes, so a failing suite no longer passes because an agent said
+  it was done (WP-R31l). Exit 0: every required command passed. Exit 1: one failed, timed out or
+  wasn't found. Exit 2: nothing could be judged (no config, a broken one, or no required command). A
+  command that fails and then passes on a second run is reported as `unsteady` and counts as a pass.
+  Each command gets `CI=true`, a closed stdin and a time limit (`timeout_seconds`, default 1,800). It
+  does not get git's repo-local variables or `NODE_TEST_CONTEXT`, and anything it leaves running is
+  ended. Ctrl-C ends everything and exits 130.
+- The package's entry point is now `bin/cli.mjs`. 2.0.0 commands live in `bin/lib/`, and every 1.x
+  command still runs from `bin/agentsmyth.mjs`.
+
+### Changed
+
+- `verification.yaml` needs only `version`, `kind` and `commands`, and a command needs only `id` and
+  `command` (`cwd` defaults to `.`, `required` to `true`). Existing 1.x files stay valid.
+- **Breaking:** an `env` value that isn't text, such as `PORT: 8080`, is now an error for both
+  `verify` and `agentsmyth check`. It used to be a warning. Quote it: `PORT: "8080"`.
+- **Breaking:** `verify` runs each command as one program and its arguments, with no shell. A shell
+  line can lose a failure: `npm test | tee log` passes with failing tests. A command with shell
+  syntax (a pipe, `&&`, `;`, `$VAR`, a redirect, a wildcard, several lines) is refused with exit 2,
+  and the message names the field that does the job instead: `env` for variables, `cwd` for
+  folders, one entry in `commands` per step. agentsmyth keeps each command's output itself.
+
+### Known limits
+
+- A repository's own script that pipes, such as `"test": "vitest | tee log"` in `package.json`, is
+  run by npm through its own shell, and `verify` judges the exit code npm reports.
+- A process that leaves its process group (a daemon that calls `setsid`) is not ended. On Windows,
+  which has no process groups, a process a finished command leaves running is not ended either.
+
 ## [1.1.1] - 2026-10-12
 
 Bug-fix release for two defects reported from a repository upgraded to 1.1.0.

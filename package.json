@@ -4,12 +4,13 @@
   "description": "Portable AI lifecycle workflow — drop into any repo and let your agent drive structured, evidence-based engineering.",
   "type": "module",
   "bin": {
-    "agentsmyth": "./bin/agentsmyth.mjs"
+    "agentsmyth": "./bin/cli.mjs"
   },
   "files": [
     "bin/",
     "dist/",
     "src/assets/",
+    "src/workflow/schemas/",
     "validators/"
   ],
   "engines": {
@@ -55,6 +56,7 @@
     "domain-placeholders:test": "node test/run-domain-placeholders-tests.mjs",
     "agents-md:test": "node test/run-agents-md-tests.mjs",
     "consumer-sweep:test": "node test/run-consumer-sweep-tests.mjs",
+    "verify:test": "node test/run-verify-tests.mjs",
     "capture:gate": "node scripts/capture-gate-refusal.mjs",
     "site:dev": "vitepress dev site",
     "site:build": "vitepress build site",
@@ -65,6 +67,7 @@
     "esbuild": "^0.28.1",
     "mermaid": "^11.16.0",
     "vitepress": "^1.6.4",
-    "vitepress-plugin-mermaid": "^2.0.17"
+    "vitepress-plugin-mermaid": "^2.0.17",
+    "yaml": "^2.9.1"
   }
 }

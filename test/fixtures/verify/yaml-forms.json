@@ -1,0 +1,322 @@
+[
+  {
+    "name": "comment after value",
+    "text": "a: 1 # note\n"
+  },
+  {
+    "name": "comment after string",
+    "text": "a: npm test # run tests\n"
+  },
+  {
+    "name": "duplicate key commands",
+    "text": "commands:\n  - id: a\n    command: x\ncommands:\n  - id: b\n    command: y\n"
+  },
+  {
+    "name": "quoted with colon",
+    "text": "a: \"x: y\"\n"
+  },
+  {
+    "name": "plain with colon-space",
+    "text": "command: echo a: b\n"
+  },
+  {
+    "name": "hash in quoted",
+    "text": "a: \"x # y\"\n"
+  },
+  {
+    "name": "url value",
+    "text": "a: http://x.y/z\n"
+  },
+  {
+    "name": "float",
+    "text": "a: 1.5\n"
+  },
+  {
+    "name": "negative float",
+    "text": "a: -0.5\n"
+  },
+  {
+    "name": "octal-ish",
+    "text": "a: 0o17\n"
+  },
+  {
+    "name": "hex",
+    "text": "a: 0x1F\n"
+  },
+  {
+    "name": "yes stays text",
+    "text": "a: yes\n"
+  },
+  {
+    "name": "True caps",
+    "text": "a: True\n"
+  },
+  {
+    "name": "Null caps",
+    "text": "a: Null\n"
+  },
+  {
+    "name": "empty value",
+    "text": "a:\n"
+  },
+  {
+    "name": "tilde",
+    "text": "a: ~\n"
+  },
+  {
+    "name": "flow map",
+    "text": "env: { A: \"1\", B: two }\n"
+  },
+  {
+    "name": "flow seq of quoted with comma",
+    "text": "a: [\"x, y\", z]\n"
+  },
+  {
+    "name": "flow seq nested",
+    "text": "a: [[1,2],[3]]\n"
+  },
+  {
+    "name": "single-quote escape",
+    "text": "a: 'it''s'\n"
+  },
+  {
+    "name": "double-quote unicode",
+    "text": "a: \"\\u00e9\"\n"
+  },
+  {
+    "name": "tab indent",
+    "text": "a:\n\tb: 1\n"
+  },
+  {
+    "name": "seq unindented under key",
+    "text": "a:\n- 1\n- 2\n"
+  },
+  {
+    "name": "seq of seq",
+    "text": "a:\n  - - 1\n    - 2\n"
+  },
+  {
+    "name": "block literal in seq item",
+    "text": "commands:\n  - id: a\n    command: |\n      echo 1\n      echo 2\n"
+  },
+  {
+    "name": "block folded top",
+    "text": "a: >\n  x\n  y\n"
+  },
+  {
+    "name": "multi-line plain",
+    "text": "a: one\n  two\n"
+  },
+  {
+    "name": "anchor alias",
+    "text": "a: &x 1\nb: *x\n"
+  },
+  {
+    "name": "doc marker",
+    "text": "---\na: 1\n"
+  },
+  {
+    "name": "doc end",
+    "text": "a: 1\n...\n"
+  },
+  {
+    "name": "key with spaces quoted",
+    "text": "\"a b\": 1\n"
+  },
+  {
+    "name": "dash value no space",
+    "text": "a: -x\n"
+  },
+  {
+    "name": "string number-like",
+    "text": "version: 1.0\n"
+  },
+  {
+    "name": "bool string quoted",
+    "text": "a: \"true\"\n"
+  },
+  {
+    "name": "timestamp stays text",
+    "text": "a: 2026-12-27\n"
+  },
+  {
+    "name": "empty seq item",
+    "text": "a:\n  -\n  - 1\n"
+  },
+  {
+    "name": "CRLF",
+    "text": "a: 1\r\nb: 2\r\n"
+  },
+  {
+    "name": "trailing spaces",
+    "text": "a: 1   \n"
+  },
+  {
+    "name": "two documents",
+    "text": "a: 1\n---\nb: 2\n"
+  },
+  {
+    "name": "comment only",
+    "text": "# nothing here\n"
+  },
+  {
+    "name": "empty text",
+    "text": ""
+  },
+  {
+    "name": "nested maps",
+    "text": "a:\n  b:\n    c: 1\n  d: 2\n"
+  },
+  {
+    "name": "seq of maps two keys",
+    "text": "commands:\n  - id: test\n    command: npm test\n    required: false\n"
+  },
+  {
+    "name": "flow seq of plain words",
+    "text": "phases: [review, ship]\n"
+  },
+  {
+    "name": "quoted command with double quotes",
+    "text": "command: \"npm run test\"\n"
+  },
+  {
+    "name": "comment after quoted string",
+    "text": "a: \"x\" # note\n"
+  },
+  {
+    "name": "hash without space is text",
+    "text": "a: x#y\n"
+  },
+  {
+    "name": "empty flow seq and map",
+    "text": "a: []\nb: {}\n"
+  },
+  {
+    "name": "quoted key with colon",
+    "text": "\"a:b\": 1\n"
+  },
+  {
+    "name": "tag",
+    "text": "a: !!str 1\n"
+  },
+  {
+    "name": "set-like question key",
+    "text": "? a\n: 1\n"
+  },
+  {
+    "name": "literal keep chomp",
+    "text": "a: |+\n  x\n\nb: 1\n"
+  },
+  {
+    "name": "literal strip chomp",
+    "text": "a: |-\n  x\n"
+  },
+  {
+    "name": "indented sequence of scalars",
+    "text": "a:\n  - x\n  - y # c\n"
+  },
+  {
+    "name": "unterminated double quote",
+    "text": "a: \"x\n"
+  },
+  {
+    "name": "bad indentation",
+    "text": "a: 1\n  b: 2\n"
+  },
+  {
+    "name": "integer with plus",
+    "text": "a: +5\n"
+  },
+  {
+    "name": "dot inf",
+    "text": "a: .inf\n"
+  },
+  {
+    "name": "NaN",
+    "text": "a: .nan\n"
+  },
+  {
+    "name": "double-quoted escapes",
+    "text": "a: \"tab\\there\\nnew\"\n"
+  },
+  {
+    "name": "multi-line double quoted",
+    "text": "a: \"one\n  two\"\n"
+  },
+  {
+    "name": "top-level sequence",
+    "text": "- 1\n- 2\n"
+  },
+  {
+    "name": "top-level scalar",
+    "text": "hello\n"
+  },
+  {
+    "name": "windows path in single quotes",
+    "text": "cwd: 'C:\\\\x\\\\y'\n"
+  },
+  {
+    "name": "folded with a blank line",
+    "text": "a: >\n  x\n\n  y\n"
+  },
+  {
+    "name": "keep chomp at end of text",
+    "text": "a: |+\n  x\n\n"
+  },
+  {
+    "name": "unindented sequence of maps",
+    "text": "commands:\n- id: a\n  command: x\n- id: b\n  command: y\n"
+  },
+  {
+    "name": "quoted key with nested map",
+    "text": "\"k\":\n  a: 1\n"
+  },
+  {
+    "name": "proto key",
+    "text": "__proto__: 1\n"
+  },
+  {
+    "name": "number key",
+    "text": "1: a\n"
+  },
+  {
+    "name": "hex escape",
+    "text": "a: \"\\x41\"\n"
+  },
+  {
+    "name": "flow trailing comma",
+    "text": "a: [x, y, ]\n"
+  },
+  {
+    "name": "flow nested map in seq",
+    "text": "a: {b: [1, {c: d}]}\n"
+  },
+  {
+    "name": "sequence item after a comment",
+    "text": "a:\n  - # c\n    x\n"
+  },
+  {
+    "name": "literal with interior blank line",
+    "text": "a: |\n  x\n\n  y\n"
+  },
+  {
+    "name": "folded strip",
+    "text": "a: >-\n  x\n  y\n"
+  },
+  {
+    "name": "empty literal",
+    "text": "a: |\nb: 1\n"
+  },
+  {
+    "name": "seq of maps with nested list",
+    "text": "commands:\n  - id: a\n    phases:\n      - review\n      - ship\n"
+  },
+  {
+    "name": "value with url and hash fragment",
+    "text": "a: http://x/#frag\n"
+  },
+  {
+    "name": "plain with leading dash word",
+    "text": "a: --flag\n"
+  }
+]

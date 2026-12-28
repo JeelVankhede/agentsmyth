@@ -10,7 +10,10 @@
 // reports the same green as one that covers all four.
 // This test spawns all three as real subprocesses (not imports — check-setup-complete.mjs and
 // bin/agentsmyth.mjs both have side-effecting top-level/branch logic unsafe to import directly)
-// against the same set of scenarios and asserts identical output. A hand-written debug hook
+// against the same set of scenarios and asserts identical output.
+//
+// A fifth copy, bin/lib/config.mjs's resolveRoots (WP-R31l, `agentsmyth verify`), has no side
+// effects, so it is imported in a subprocess and its configRoot joins the same agreement check. A hand-written debug hook
 // (AGENTSMYTH_DEBUG_ROOT env var) in each of the two CLI-shaped files prints the resolved root
 // and exits before any real side effect runs; lib.mjs's repoRoot is a plain module export.
 import { spawnSync } from 'node:child_process';
@@ -33,6 +36,7 @@ const repoRoot = join(__dirname, '..');
 const libPath = join(repoRoot, 'src', 'workflow', 'validators', 'lib.mjs');
 const setupCompletePath = join(repoRoot, 'src', 'workflow', 'validators', 'check-setup-complete.mjs');
 const binPath = join(repoRoot, 'bin', 'agentsmyth.mjs');
+const configPath = join(repoRoot, 'bin', 'lib', 'config.mjs');
 
 let passed = 0;
 let failed = 0;
@@ -67,16 +71,24 @@ function resolveViaBin(cwd) {
   return (result.stdout ?? '').trim();
 }
 
+function resolveViaConfig(cwd) {
+  const script = `import('${configPath.replace(/\\/g, '/')}').then(m => console.log(m.resolveRoots(process.cwd()).configRoot));`;
+  const result = spawnSync(process.execPath, ['-e', script], { cwd, encoding: 'utf8' });
+  return (result.stdout ?? '').trim();
+}
+
 function assertAllAgree(scenarioId, description, cwd, expected) {
   const viaLib = resolveViaLib(cwd);
   const viaSetupComplete = resolveViaSetupComplete(cwd);
   const viaBin = resolveViaBin(cwd);
+  const viaConfig = resolveViaConfig(cwd);
 
   check(`${scenarioId}-lib`, `${description} — lib.mjs resolves to expected`, viaLib === expected);
   check(`${scenarioId}-setup-complete`, `${description} — check-setup-complete.mjs resolves to expected`, viaSetupComplete === expected);
   check(`${scenarioId}-bin`, `${description} — bin/agentsmyth.mjs resolves to expected`, viaBin === expected);
-  check(`${scenarioId}-agree`, `${description} — all three implementations agree with each other`,
-    viaLib === viaSetupComplete && viaSetupComplete === viaBin);
+  check(`${scenarioId}-verify-config`, `${description} — bin/lib/config.mjs resolves to expected`, viaConfig === expected);
+  check(`${scenarioId}-agree`, `${description} — all four implementations agree with each other`,
+    viaLib === viaSetupComplete && viaSetupComplete === viaBin && viaBin === viaConfig);
 }
 
 // ── Scenario 1: non-git directory, no repo-profile.yaml — fresh-init fallback ──────────────

@@ -179,7 +179,7 @@ Known windows currently open:
 
 | Marker | Declarations | Notes |
 |---|---|---|
-| `warn-until-1.2.0` | 6 — one in `verification.schema.yaml` (`commands[].env`, consumer-authored), five in `agent-behavior.schema.yaml` | Opened when the schema engine began enforcing `required` independently of `properties`, which newly enforced eight previously decorative declarations. Remove when 1.2.0 ships. |
+| `warn-until-1.2.0` | 5 — all in `agent-behavior.schema.yaml` | Opened when the schema engine began enforcing `required` independently of `properties`, which newly enforced eight previously decorative declarations. Remove when 1.2.0 ships. A sixth, on `commands[].env` in the verification schema, was removed in 2.0.0 (WP-R31l): a non-text `env` value is now an error. |
 
 ## After the run
 
