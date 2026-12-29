@@ -377,7 +377,8 @@ await t('list-submodule-config', 'a submodule change is seen whatever diff.ignor
   const base = git(dir, ['rev-parse', 'HEAD']).trim();
   git(dir, ['config', 'diff.ignoreSubmodules', 'all']);
   write(dir, 'mod/lib.mjs', 'changed\n');
-  git(join(dir, 'mod'), ['commit', '-qam', 'moved']);
+  // The clone has no identity of its own, and CI runners have no fallback.
+  git(join(dir, 'mod'), ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qam', 'moved']);
   return expectSet(await check(dir, base, ['src/**']), ['outside-plan mod']);
 });
 

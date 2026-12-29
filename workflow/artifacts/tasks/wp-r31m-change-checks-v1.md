@@ -36,6 +36,7 @@ orchestration:
 | Phase 5 - Docs | complete | RI9 |
 | Phase 6 - Evidence and close-out | complete | R11 |
 | Review fix pass (F1–F3) | complete | 2026-12-29 | 77/82 with the new checks against the unfixed code, then 82/82 three times; all 18 suites, validate, build and dogfood verify green. |
+| CI fix (`list-submodule-config` identity) | complete | 2026-12-29 | Reproduced locally with `user.useConfigOnly`: 81/82 before, 82/82 after. |
 
 ## Branch / Repo Status
 
@@ -127,6 +128,13 @@ The user approved a fix pass for all three findings of `workflow/artifacts/revie
 - F3: the step-`tests` message for an old test is now "…may add or change tests but not rename or delete them". New check `rule-tests-step-rename-test`; `rule-tests-step-delete-test` takes the new wording.
 - `CHANGELOG.md`'s known limit now reads "a rule that was already in a `.gitignore`".
 - Correction: Phase 6 recorded "every `:test` script (19)". `package.json` has 18. All 18 passed then and pass now.
+
+### CI fix (2026-12-29)
+
+PR #82's first CI run (52529622318, at `033de6d`) failed the `verify` job on ubuntu and windows. macOS and `validate` passed. One check failed on both: `list-submodule-config`, with `git commit -qam moved failed: Author identity unknown`. The submodule's clone has no `user.email`/`user.name` of its own, and the suite's empty global config leaves none. macOS passed because git guessed an identity from the host name, which CI runners don't allow. It is a test bug, not a `checkChange` bug. Every other check passed: ubuntu 81/82, and windows 79/80 with 2 skipped as planned (`list-mode-only`, `ignore-starting-patterns-kept`). `verify:test` also passed on both (windows 83/83, 4 skipped).
+
+- Fix: that one commit passes `-c user.email=… -c user.name=… -c commit.gpgsign=false`, as `repo()` already does through local config.
+- Proof: with `GIT_CONFIG_PARAMETERS="'user.useConfigOnly'='true'"` (git may not guess), the unfixed suite fails exactly as CI did (81/82), and the fixed suite passes 82/82.
 
 ## Verification Items
 
