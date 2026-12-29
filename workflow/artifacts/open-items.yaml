@@ -317,3 +317,9 @@ items:
     next_action: "Check whether the other suites leak temp folders on every run: about 200 agentsmyth-lift-*, agentsmyth-write-*, agentsmyth-contain-*, agentsmyth-emptybundle-* and agentsmyth-mutation-* folders sit in the macOS temp folder. Run each suite once and compare counts before and after; fix any suite that leaves folders. verify:test itself leaves none (6 before, 6 after a full run on 2026-12-28)."
     status: open
     first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-129
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31d: keep agent-tool state out of the run's work tree, or cover it with a committed .gitignore. checkChange (WP-R31m) trusts only ignore rules from a .gitignore at the starting commit and the person's global excludes (Q8, RI10). Files an agent tool hides through .git/info/exclude are therefore outside-plan, for example Claude Code's .claude/scheduled_tasks.lock and .claude/worktrees/ (verify T1, 2026-12-29). The user chose option (a): checkChange stays as it is, and the run's copy handles it."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
