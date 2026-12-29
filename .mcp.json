@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "house-rules": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "--prefix=/",
+        "--package=house-rules-mcp@0.5.0",
+        "house-rules",
+        "serve"
+      ]
+    }
+  }
+}
