@@ -57,6 +57,7 @@
     "agents-md:test": "node test/run-agents-md-tests.mjs",
     "consumer-sweep:test": "node test/run-consumer-sweep-tests.mjs",
     "verify:test": "node test/run-verify-tests.mjs",
+    "change:test": "node test/run-change-tests.mjs",
     "capture:gate": "node scripts/capture-gate-refusal.mjs",
     "site:dev": "vitepress dev site",
     "site:build": "vitepress build site",

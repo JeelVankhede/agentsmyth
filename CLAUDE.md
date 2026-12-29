@@ -117,7 +117,7 @@ Everything hinges on a three-world split. Get this wrong and you will edit the w
 | `src/workflow/validators/` | Source validators (`lib.mjs` = parser + schema engine) |
 | `src/setup/SKILL.md` | The one-time porting skill the agent runs in a consumer repo |
 | `scripts/build-bundle.mjs` | Source → `dist/` compiler |
-| `bin/cli.mjs`, `bin/lib/` | Package entry point; 2.0.0 commands (`agentsmyth verify`) live in `bin/lib/`, everything else goes to `bin/agentsmyth.mjs` |
+| `bin/cli.mjs`, `bin/lib/` | Package entry point; 2.0.0 commands (`agentsmyth verify`) and the loop's checks (`change.mjs`: `checkChange`) live in `bin/lib/`, everything else goes to `bin/agentsmyth.mjs` |
 | `bin/agentsmyth.mjs` | The `init` CLI |
 | `src/adapters/` | Five tool gate shims (source of truth for gates) |
 | `examples/` | Three worked repos, checked by `validate-example.mjs` |
@@ -136,6 +136,7 @@ Everything hinges on a three-world split. Get this wrong and you will edit the w
 - [ ] Ran `npm run violations:test` and it passed — every fixture rejected, and the suite prints its own count. Do not restate the number here: it has drifted four times (44 → 60 → 69 → 84) because nothing derived it.
 - [ ] Ran `npm run conformance:test` and it passed.
 - [ ] Ran `npm run verify:test` and it passed (the `agentsmyth verify` suite).
+- [ ] Ran `npm run change:test` and it passed (the `checkChange` suite).
 - [ ] Adapters still in sync if a gate changed.
 - [ ] No new runtime dependency introduced.
 - [ ] Standard/Complex work has its artifact chain under `workflow/artifacts/`.

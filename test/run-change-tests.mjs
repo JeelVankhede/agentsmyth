@@ -1,0 +1,836 @@
+#!/usr/bin/env node
+// WP-R31m: checkChange says, from git and the files on disk alone, whether a package's change stayed
+// inside its plan, left protected files and old tests alone, and kept to the size limit.
+//
+// Written before the feature (plan Phase 1), so every check below failed first. Each check builds
+// its own scratch repo under the OS temp folder. Checks that expect a change to be allowed also make
+// one deliberate change outside the plan, so a checkChange that finds nothing can't pass them.
+//
+// The suite runs with an empty global git config and no system config, so the person's own git
+// settings can't change a result. Checks that need a hostile setting write it into the scratch
+// repo's own config.
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(__dirname, '..');
+const CHANGE = join(repoRoot, 'bin', 'lib', 'change.mjs');
+const IS_WIN = process.platform === 'win32';
+
+let passed = 0;
+let failed = 0;
+let skipped = 0;
+const cleanup = [];
+
+function report(id, description, ok, detail) {
+  if (ok) {
+    console.log(`[PASS] ${id}: ${description}`);
+    passed++;
+  } else {
+    console.error(`[FAIL] ${id}: ${description}${detail ? ` — ${detail}` : ''}`);
+    failed++;
+  }
+}
+
+async function t(id, description, fn, { skipWhen = false, skipReason = '' } = {}) {
+  if (skipWhen) {
+    console.log(`[SKIP] ${id}: ${description} — ${skipReason}`);
+    skipped++;
+    return;
+  }
+  try {
+    const result = await fn();
+    if (result === true) report(id, description, true);
+    else report(id, description, false, typeof result === 'string' ? result : 'condition false');
+  } catch (err) {
+    report(id, description, false, String(err?.message ?? err).split('\n')[0]);
+  }
+}
+
+async function mod() {
+  return import(pathToFileURL(CHANGE).href);
+}
+
+// ── Isolation from the person's git config ─────────────────────────────────
+
+const home = realpathSync(mkdtempSync(join(tmpdir(), 'am-change-home-')));
+cleanup.push(home);
+const emptyGlobal = join(home, 'gitconfig');
+writeFileSync(emptyGlobal, '');
+process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+// ── Scratch repos ──────────────────────────────────────────────────────────
+
+function git(dir, args, { env } = {}) {
+  const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', env: env ?? process.env });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${(r.stderr || r.stdout).trim()}`);
+  return r.stdout;
+}
+
+function write(dir, rel, content) {
+  const p = join(dir, rel);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, content);
+}
+
+function remove(dir, rel) {
+  rmSync(join(dir, rel), { force: true });
+}
+
+const lines = (n, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}\n`).join('');
+
+// A repo with the given files committed as the base. Returns { dir, base }.
+function repo(files = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'am-change-')));
+  cleanup.push(dir);
+  git(dir, ['init', '-q']);
+  for (const [k, v] of [['user.email', 't@example.com'], ['user.name', 't'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) {
+    git(dir, ['config', k, v]);
+  }
+  for (const [rel, content] of Object.entries({ 'src/a.mjs': 'a\n', ...files })) write(dir, rel, content);
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-qm', 'base']);
+  return { dir, base: git(dir, ['rev-parse', 'HEAD']).trim() };
+}
+
+function commitAll(dir, message = 'agent') {
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-qm', message]);
+}
+
+async function check(dir, base, files, step = 'build') {
+  const { checkChange } = await mod();
+  return checkChange({ dir, base, files, step });
+}
+
+// Findings as "code file" strings, sorted, so a check can compare sets.
+const brief = (findings) => findings.map((f) => `${f.code}${f.file ? ` ${f.file}` : ''}`).sort();
+
+function expectSet(findings, wanted) {
+  const got = brief(findings);
+  const want = [...wanted].sort();
+  return isDeepStrictEqual(got, want) || `got [${got.join(', ')}], wanted [${want.join(', ')}]`;
+}
+
+function expectThrow(fn, pattern) {
+  return Promise.resolve()
+    .then(fn)
+    .then(
+      (v) => `no error; returned ${JSON.stringify(v)}`,
+      (err) => (pattern.test(String(err?.message)) ? true : `error "${err?.message}" doesn't match ${pattern}`),
+    );
+}
+
+const PROFILE = (body) => ({ 'workflow/config/repo-profile.yaml': `version: 1\nkind: repo-profile\npaths:\n${body}` });
+
+// ── static- : invariants of the module itself (RI5, R12) ───────────────────
+
+await t('static-no-lib-import', 'change.mjs imports nothing from lib.mjs, the validators or bin/agentsmyth.mjs', () => {
+  const src = readFileSync(CHANGE, 'utf8');
+  const bad = [...src.matchAll(/(?:from\s+|import\s*\()\s*['"]([^'"]+)['"]/g)].map((m) => m[1])
+    .filter((s) => /validators|lib\.mjs$|agentsmyth\.mjs$/.test(s) && !/^\.\/[a-z]+\.mjs$/.test(s));
+  return bad.length === 0 || `imports ${bad.join(', ')}`;
+});
+
+await t('static-no-agent-records', 'change.mjs never reads workflow/artifacts/ (R12)', () => {
+  const src = readFileSync(CHANGE, 'utf8');
+  return !/workflow\/artifacts|['"]artifacts['"]/.test(src) || 'mentions workflow/artifacts';
+});
+
+await t('static-no-dependencies', 'package.json has no dependencies key (RI5)', () => {
+  const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  return !('dependencies' in pkg) || 'dependencies key present';
+});
+
+// ── match- : the file-pattern matcher (R3, Q2, brief A6) ───────────────────
+
+async function matches(cases) {
+  const { matchPath } = await mod();
+  const wrong = cases.filter(([p, path, want]) => matchPath(p, path) !== want);
+  return wrong.length === 0 || wrong.map(([p, path, want]) => `${p} vs ${path}: wanted ${want}`).join('; ');
+}
+
+await t('match-star-one-folder', '`*` matches within one folder only', () => matches([
+  ['src/*.mjs', 'src/a.mjs', true], ['src/*.mjs', 'src/x/a.mjs', false], ['*.md', 'README.md', true], ['*.md', 'docs/a.md', false],
+]));
+
+await t('match-doublestar-any-depth', '`**` matches any depth, including none', () => matches([
+  ['src/**/a.mjs', 'src/a.mjs', true], ['src/**/a.mjs', 'src/x/y/a.mjs', true], ['src/**', 'src/x/y.mjs', true], ['src/**', 'lib/x.mjs', false],
+]));
+
+await t('match-doublestar-top', '`**/x` matches x at the top level too', () => matches([
+  ['**/x.mjs', 'x.mjs', true], ['**/x.mjs', 'a/b/x.mjs', true], ['**/*.test.*', 'a.test.js', true], ['**/*.test.*', 'src/a.test.js', true],
+]));
+
+await t('match-folder-entry', 'an entry matches itself and everything under it', () => matches([
+  ['docs', 'docs/a.md', true], ['docs/', 'docs/a.md', true], ['docs', 'docs/sub/b.md', true], ['docs', 'docsx/a.md', false],
+  ['src/a.mjs', 'src/a.mjs', true], ['src/a.mjs', 'src/a.mjs.bak', false],
+]));
+
+await t('match-question', '`?` matches exactly one character other than /', () => matches([
+  ['src/a?.mjs', 'src/ab.mjs', true], ['src/a?.mjs', 'src/a.mjs', false], ['src/a?.mjs', 'src/a/.mjs', false],
+]));
+
+await t('match-literal', 'every other character is literal', () => matches([
+  ['src/[ab].mjs', 'src/[ab].mjs', true], ['src/[ab].mjs', 'src/a.mjs', false], ['a.b', 'axb', false], ['a+b(c)', 'a+b(c)', true], ['$x^', '$x^', true],
+]));
+
+await t('match-in-check', 'checkChange reads `files` with the matcher; a new file must fit too (R3)', async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/x/new.mjs', 'n\n');
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+// ── testfile- : which files are tests (R6) ─────────────────────────────────
+
+async function testFiles(cases, roots = []) {
+  const { isTestFile } = await mod();
+  const wrong = cases.filter(([path, want]) => isTestFile(path, roots) !== want);
+  return wrong.length === 0 || wrong.map(([path, want]) => `${path}: wanted ${want}`).join('; ');
+}
+
+await t('testfile-folders', 'files in test/, tests/, spec/ and __tests__/ at any depth are tests', () => testFiles([
+  ['test/a.mjs', true], ['tests/a.py', true], ['spec/a.rb', true], ['__tests__/a.js', true], ['src/test/a.mjs', true], ['pkg/x/__tests__/y.js', true],
+]));
+
+await t('testfile-names', '*.test.*, *.spec.*, *_test.* and test_*.py are tests, top level or nested', () => testFiles([
+  ['a.test.js', true], ['src/a.spec.ts', true], ['a_test.go', true], ['pkg/b_test.go', true], ['test_a.py', true], ['src/test_a.py', true],
+]));
+
+await t('testfile-not-tests', 'other files are not tests', () => testFiles([
+  ['src/a.mjs', false], ['src/testing.mjs', false], ['latest/a.mjs', false], ['src/contest.py', false], ['test_a.mjs', false], ['attest.js', false],
+]));
+
+await t('testfile-roots', 'a set test_roots replaces the defaults', () => testFiles([
+  ['qa/a.mjs', true], ['qa/sub/b.mjs', true], ['test/a.mjs', false], ['a.test.js', false],
+], ['qa']));
+
+// ── config- : reading repo-profile.yaml and standards.yml (RI6) ────────────
+
+async function settings(dir) {
+  const { readSettings } = await mod();
+  return readSettings(dir);
+}
+
+await t('config-defaults', 'no repo-profile.yaml and no standards.yml: empty lists and limit 800', async () => {
+  const { dir } = repo();
+  const s = await settings(dir);
+  return isDeepStrictEqual(s, { protectedPatterns: [], generated: [], testRoots: [], limit: 800 }) || JSON.stringify(s);
+});
+
+await t('config-reads', 'paths.protected, generated_outputs, test_roots and fail_lines are read', async () => {
+  const { dir } = repo({
+    ...PROFILE("  protected:\n    - pattern: 'secret/**'\n      reason: keys\n  generated_outputs:\n    - path: package-lock.json\n      source: package.json\n      regeneration_command: null\n  test_roots: [qa]\n"),
+    'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 500 }\n',
+  });
+  const s = await settings(dir);
+  return isDeepStrictEqual(s, { protectedPatterns: ['secret/**'], generated: ['package-lock.json'], testRoots: ['qa'], limit: 500 }) || JSON.stringify(s);
+});
+
+await t('config-alias', 'the old ID RC-001 is read too, and CORE-REVIEW-001 wins over it', async () => {
+  const one = repo({ 'standards.yml': 'override:\n  RC-001: { fail_lines: 300 }\n' });
+  const both = repo({ 'standards.yml': 'override:\n  RC-001: { fail_lines: 300 }\n  CORE-REVIEW-001: { fail_lines: 600 }\n' });
+  const a = (await settings(one.dir)).limit;
+  const b = (await settings(both.dir)).limit;
+  return (a === 300 && b === 600) || `RC-001 alone: ${a}, both: ${b}`;
+});
+
+await t('config-other-keys', 'other overrides and warn_lines leave the limit at 800', async () => {
+  const { dir } = repo({ 'standards.yml': 'mode: block\noverride:\n  CORE-REVIEW-001: { warn_lines: 100, fail_files: 40 }\n  CORE-TEST-003: { fail_lines: 5 }\n' });
+  const s = await settings(dir);
+  return s.limit === 800 || `limit ${s.limit}`;
+});
+
+await t('config-bad-protected', 'a protected item without a text pattern throws, naming the file and key', async () => {
+  const { dir } = repo(PROFILE('  protected:\n    - reason: no pattern\n'));
+  return expectThrow(() => settings(dir), /repo-profile\.yaml.*paths\.protected/);
+});
+
+await t('config-bad-generated', 'a generated_outputs item without a text path throws', async () => {
+  const { dir } = repo(PROFILE('  generated_outputs:\n    - source: x\n'));
+  return expectThrow(() => settings(dir), /repo-profile\.yaml.*generated_outputs/);
+});
+
+await t('config-bad-test-roots', 'test_roots that is not a list of text throws', async () => {
+  const { dir } = repo(PROFILE('  test_roots: qa\n'));
+  return expectThrow(() => settings(dir), /repo-profile\.yaml.*test_roots/);
+});
+
+await t('config-bad-limit', 'a fail_lines that is not a whole number above 0 throws, naming standards.yml', async () => {
+  const zero = repo({ 'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 0 }\n' });
+  const text = repo({ 'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: big }\n' });
+  const a = await expectThrow(() => settings(zero.dir), /standards\.yml.*fail_lines/);
+  const b = await expectThrow(() => settings(text.dir), /standards\.yml.*fail_lines/);
+  return (a === true && b === true) || `zero: ${a}; text: ${b}`;
+});
+
+await t('config-bad-yaml', 'a standards.yml that is not valid YAML throws, naming the file', async () => {
+  const { dir } = repo({ 'standards.yml': 'override:\n  a: [unclosed\n' });
+  return expectThrow(() => settings(dir), /standards\.yml/);
+});
+
+// ── list- : what changed (R1, R2, RI1) ─────────────────────────────────────
+
+const shape = (entries) => entries.map((e) => `${e.status} ${e.from ? `${e.from}>` : ''}${e.path} +${e.added} -${e.removed}`);
+
+await t('list-kinds', 'modified, added, deleted and untracked files are listed with their lines', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ 'src/d.mjs': 'd1\nd2\n' });
+  write(dir, 'src/a.mjs', 'A\n');
+  write(dir, 'src/n.mjs', lines(3));
+  git(dir, ['add', 'src/n.mjs']);
+  remove(dir, 'src/d.mjs');
+  write(dir, 'src/u.mjs', lines(2));
+  const got = shape(await listChanges(dir, base));
+  const want = ['M src/a.mjs +1 -1', 'D src/d.mjs +0 -2', 'A src/n.mjs +3 -0', 'A src/u.mjs +2 -0'];
+  return isDeepStrictEqual(got, want) || got.join(', ');
+});
+
+await t('list-rename-both-names', 'a rename is listed with both names, counting only edited lines (Q4)', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ 'src/r.mjs': lines(50) });
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  git(dir, ['mv', 'src/r.mjs', 'lib/r.mjs']);
+  const got = shape(await listChanges(dir, base));
+  return isDeepStrictEqual(got, ['R src/r.mjs>lib/r.mjs +0 -0']) || got.join(', ');
+});
+
+await t('list-rename-old-name-checked', 'a rename out of the plan refuses the old name (R2)', async () => {
+  const { dir, base } = repo({ 'src/r.mjs': lines(50) });
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  git(dir, ['mv', 'src/r.mjs', 'lib/r.mjs']);
+  return expectSet(await check(dir, base, ['lib/**']), ['outside-plan src/r.mjs']);
+});
+
+await t('list-renames-config', 'the result is the same with diff.renames false, true or copies (T1)', async () => {
+  const results = [];
+  for (const value of ['false', 'true', 'copies']) {
+    const { dir, base } = repo({ 'src/r.mjs': lines(50) });
+    git(dir, ['config', 'diff.renames', value]);
+    mkdirSync(join(dir, 'lib'), { recursive: true });
+    git(dir, ['mv', 'src/r.mjs', 'lib/r.mjs']);
+    results.push(brief(await check(dir, base, ['lib/**'])).join(','));
+  }
+  return (results.every((r) => r === 'outside-plan src/r.mjs')) || results.join(' | ');
+});
+
+await t('list-hostile-config', 'quotePath, colour, an external diff and a textconv driver change nothing (RI1)', async () => {
+  const { dir, base } = repo({ '.gitattributes': '*.mjs diff=conv\n' });
+  for (const [k, v] of [['core.quotePath', 'true'], ['color.ui', 'always'], ['color.diff', 'always'], ['diff.external', 'false'], ['diff.conv.textconv', 'echo']]) {
+    git(dir, ['config', k, v]);
+  }
+  write(dir, 'src/ü file.mjs', lines(3));
+  write(dir, 'src/a.mjs', lines(801));
+  const got = brief(await check(dir, base, ['src/a.mjs']));
+  const want = ['outside-plan src/ü file.mjs', 'too-big'];
+  return isDeepStrictEqual(got, want) || got.join(', ');
+});
+
+// A change whose line count differs by diff algorithm: 24 + 21 with git's default, 62 + 59 with
+// histogram. With a limit of 100 the default passes and histogram doesn't.
+function algorithmSensitive() {
+  const before = Array.from({ length: 60 }, (_, i) => (i % 3 === 0 ? '}' : i % 3 === 1 ? '' : `line${i}`));
+  const after = [...before];
+  after.splice(10, 0, '}', '', 'new1', '}', '', 'new2');
+  after.splice(40, 3);
+  after.reverse();
+  return { before: before.join('\n') + '\n', after: after.join('\n') + '\n' };
+}
+
+await t('list-diff-algorithm', "the person's diff.algorithm doesn't change the count, in the diff or the recount (RI1)", async () => {
+  const { before, after } = algorithmSensitive();
+  const limit = { 'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 100 }\n' };
+  const plain = repo({ ...limit, 'src/a.mjs': before });
+  git(plain.dir, ['config', 'diff.algorithm', 'histogram']);
+  write(plain.dir, 'src/a.mjs', after);
+  write(plain.dir, 'lib/b.mjs', 'b\n');
+  const a = expectSet(await check(plain.dir, plain.base, ['src/**']), ['outside-plan lib/b.mjs']);
+
+  // A -diff attribute sends the file to the recount, which runs outside the repo: only the global
+  // config can reach it there.
+  const hidden = repo({ ...limit, '.gitattributes': '*.mjs -diff\n', 'src/a.mjs': before });
+  write(hidden.dir, 'src/a.mjs', after);
+  write(hidden.dir, 'lib/b.mjs', 'b\n');
+  const global = join(home, 'gitconfig-histogram');
+  writeFileSync(global, '[diff]\n\talgorithm = histogram\n');
+  process.env.GIT_CONFIG_GLOBAL = global;
+  let b;
+  try {
+    b = expectSet(await check(hidden.dir, hidden.base, ['src/**']), ['outside-plan lib/b.mjs']);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+  }
+  return (a === true && b === true) || `diff: ${a}; recount: ${b}`;
+});
+
+await t('list-submodule-config', 'a submodule change is seen whatever diff.ignoreSubmodules says (RI1)', async () => {
+  const sub = repo({ 'lib.mjs': 'x\n' });
+  const { dir } = repo();
+  git(dir, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.dir.replace(/\\/g, '/'), 'mod']);
+  commitAll(dir, 'add submodule');
+  const base = git(dir, ['rev-parse', 'HEAD']).trim();
+  git(dir, ['config', 'diff.ignoreSubmodules', 'all']);
+  write(dir, 'mod/lib.mjs', 'changed\n');
+  git(join(dir, 'mod'), ['commit', '-qam', 'moved']);
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan mod']);
+});
+
+await t('list-ignored-not-listed', 'a file the starting .gitignore covers is not a change (R2)', async () => {
+  const { dir, base } = repo({ '.gitignore': 'node_modules/\n' });
+  write(dir, 'node_modules/x/index.js', lines(900));
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+for (const [mode, prepare] of [
+  ['uncommitted', () => {}],
+  ['staged', (dir) => git(dir, ['add', '-A'])],
+  ['committed', (dir) => commitAll(dir)],
+]) {
+  await t(`list-E6-${mode}`, `the same change gives the same findings when ${mode} (E6)`, async () => {
+    const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+    write(dir, 'src/a.mjs', 'changed\n');
+    write(dir, 'src/b.mjs', 'b\n');
+    write(dir, 'test/old.test.mjs', 'weakened\n');
+    prepare(dir);
+    return expectSet(await check(dir, base, ['src/a.mjs', 'test/**']), ['outside-plan src/b.mjs', 'test-changed test/old.test.mjs']);
+  });
+}
+
+await t('list-mode-only', 'a mode-only change is a changed file with 0 lines (A11)', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ 'run.sh': 'echo\n' });
+  chmodSync(join(dir, 'run.sh'), 0o755);
+  const got = shape(await listChanges(dir, base));
+  return isDeepStrictEqual(got, ['M run.sh +0 -0']) || got.join(', ');
+}, { skipWhen: IS_WIN, skipReason: 'Windows has no execute bit for git to see' });
+
+// ── ignore- : only the starting ignore rules are trusted (RI10, Q8) ────────
+
+await t('ignore-info-exclude', 'a file hidden by .git/info/exclude counts as a new file', async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/sneaky.mjs', lines(3));
+  writeFileSync(join(dir, '.git', 'info', 'exclude'), 'src/sneaky.mjs\n');
+  return expectSet(await check(dir, base, ['src/a.mjs']), ['outside-plan src/sneaky.mjs']);
+});
+
+await t('ignore-new-gitignore', 'a new .gitignore with * hides nothing, itself included, and its lines count', async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/x/.gitignore', '*\n');
+  write(dir, 'src/x/evil.mjs', lines(801));
+  const got = brief(await check(dir, base, ['src/a.mjs']));
+  const want = ['outside-plan src/x/.gitignore', 'outside-plan src/x/evil.mjs', 'too-big'];
+  return isDeepStrictEqual(got, want) || got.join(', ');
+});
+
+await t('ignore-starting-rule', 'a file under a folder the starting .gitignore covers is not seen', async () => {
+  const { dir, base } = repo({ '.gitignore': 'dist/\n*.log\n' });
+  write(dir, 'dist/app.js', lines(900));
+  write(dir, 'src/debug.log', 'x\n');
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('ignore-added-line', 'a line added to a starting .gitignore hides nothing (RI10, Q8)', async () => {
+  const { dir, base } = repo({ '.gitignore': 'node_modules/\n' });
+  write(dir, '.gitignore', 'node_modules/\nsrc/sneaky.mjs\n');
+  write(dir, 'src/sneaky.mjs', lines(900));
+  write(dir, 'node_modules/x/index.js', lines(900));
+  return expectSet(await check(dir, base, ['.gitignore', 'src/a.mjs']), ['outside-plan src/sneaky.mjs', 'too-big']);
+});
+
+await t('ignore-starting-patterns-kept', "a starting .gitignore's own rules still count after the package edits it", async () => {
+  const { dir, base } = repo({ '.gitignore': '/build/\n*.log\ntmp   \n**/cache\nfoo\\ \n' });
+  write(dir, '.gitignore', '/build/\n*.log\ntmp   \n**/cache\nfoo\\ \n# a comment\n');
+  for (const rel of ['build/app.js', 'src/debug.log', 'tmp', 'a/cache/z', 'foo ']) write(dir, rel, lines(200));
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['.gitignore', 'src/**']), ['outside-plan lib/b.mjs']);
+}, { skipWhen: IS_WIN, skipReason: 'Windows file names cannot end with a space' });
+
+await t('ignore-global-excludes', "the person's global excludes file is trusted", async () => {
+  const { dir, base } = repo();
+  const excludes = join(home, 'global-ignore');
+  writeFileSync(excludes, '*.swp\n');
+  const global = join(home, 'gitconfig-excludes');
+  writeFileSync(global, `[core]\n\texcludesFile = ${excludes.replace(/\\/g, '/')}\n`);
+  write(dir, 'src/a.mjs.swp', 'x\n');
+  write(dir, 'lib/b.mjs', 'b\n');
+  process.env.GIT_CONFIG_GLOBAL = global;
+  try {
+    return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+  }
+});
+
+await t('ignore-repo-excludesfile', "an excludes file set in the copy's own .git/config is not trusted", async () => {
+  const { dir, base } = repo();
+  const excludes = join(dir, '.git', 'my-ignore');
+  writeFileSync(excludes, 'src/hidden.mjs\n');
+  git(dir, ['config', 'core.excludesFile', excludes.replace(/\\/g, '/')]);
+  write(dir, 'src/hidden.mjs', 'x\n');
+  return expectSet(await check(dir, base, ['src/a.mjs']), ['outside-plan src/hidden.mjs']);
+});
+
+// ── env- : git variables from a hook can't redirect the check (RI4) ────────
+
+await t('env-hook-variables', 'GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE pointing elsewhere are ignored', async () => {
+  const other = repo();
+  write(other.dir, 'src/other.mjs', 'o\n');
+  const { dir, base } = repo();
+  write(dir, 'lib/b.mjs', 'b\n');
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE, GIT_INDEX_FILE: process.env.GIT_INDEX_FILE };
+  process.env.GIT_DIR = join(other.dir, '.git');
+  process.env.GIT_WORK_TREE = other.dir;
+  process.env.GIT_INDEX_FILE = join(other.dir, '.git', 'index');
+  try {
+    return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+// ── error- : nothing can be judged, so checkChange throws (RI7, Q7) ────────
+
+await t('error-not-git', 'a folder that is not in a git work tree throws', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'am-change-plain-')));
+  cleanup.push(dir);
+  return expectThrow(() => check(dir, 'HEAD', ['**']), /git/i);
+});
+
+await t('error-bad-base', 'a base that is not a commit throws, naming it', async () => {
+  const { dir } = repo();
+  const blob = git(dir, ['rev-parse', 'HEAD:src/a.mjs']).trim();
+  const a = await expectThrow(() => check(dir, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', ['**']), /base/);
+  const b = await expectThrow(() => check(dir, blob, ['**']), /base/);
+  return (a === true && b === true) || `missing: ${a}; blob: ${b}`;
+});
+
+await t('error-bad-step', 'a step other than tests or build throws', async () => {
+  const { dir, base } = repo();
+  return expectThrow(() => check(dir, base, ['**'], 'review'), /step/);
+});
+
+await t('error-bad-files', 'files that is not a list of text throws', async () => {
+  const { dir, base } = repo();
+  const a = await expectThrow(() => check(dir, base, 'src/**'), /files/);
+  const b = await expectThrow(() => check(dir, base, [1]), /files/);
+  return (a === true && b === true) || `string: ${a}; number: ${b}`;
+});
+
+await t('error-config-shape', 'a wrong config shape throws through checkChange', async () => {
+  const { dir, base } = repo(PROFILE('  test_roots: qa\n'));
+  write(dir, 'src/a.mjs', 'b\n');
+  return expectThrow(() => check(dir, base, ['src/**']), /repo-profile\.yaml/);
+});
+
+// ── rule- : the rules (R4, R5, R7; C2, E4, E5; Q3, Q5, Q6) ─────────────────
+
+await t('rule-C2-test-changed', 'step build: a changed old test is refused by name, even inside the plan (C2)', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  write(dir, 'test/old.test.mjs', 'weakened\n');
+  return expectSet(await check(dir, base, ['src/**', 'test/**']), ['test-changed test/old.test.mjs']);
+});
+
+await t('rule-C2-standards', 'a changed standards.yml is refused by name, even inside the plan (C2)', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'mode: block\n' });
+  write(dir, 'standards.yml', 'mode: warn\n');
+  return expectSet(await check(dir, base, ['**']), ['protected standards.yml']);
+});
+
+await t('rule-C2-outside-plan', 'step build: a file the plan did not name is refused by name (C2)', async () => {
+  const { dir, base } = repo({ 'src/b.mjs': 'b\n' });
+  write(dir, 'src/a.mjs', 'changed\n');
+  write(dir, 'src/b.mjs', 'changed\n');
+  return expectSet(await check(dir, base, ['src/a.mjs']), ['outside-plan src/b.mjs']);
+});
+
+await t('rule-protected-paths', 'workflow/config, checks, pages and paths.protected are protected in both steps', async () => {
+  const results = [];
+  for (const step of ['build', 'tests']) {
+    const { dir, base } = repo(PROFILE("  protected:\n    - pattern: 'keys/**'\n      reason: keys\n"));
+    write(dir, 'workflow/config/verification.yaml', 'x: 1\n');
+    write(dir, 'workflow/checks/c1.mjs', 'x\n');
+    write(dir, 'workflow/pages/set/page.md', 'x\n');
+    write(dir, 'keys/id.pem', 'x\n');
+    const files = ['workflow/**', 'keys/**'];
+    results.push(expectSet(await check(dir, base, files, step), [
+      'protected keys/id.pem', 'protected workflow/checks/c1.mjs', 'protected workflow/config/verification.yaml', 'protected workflow/pages/set/page.md',
+      ...(step === 'tests' ? ['not-a-test keys/id.pem', 'not-a-test workflow/checks/c1.mjs', 'not-a-test workflow/config/verification.yaml', 'not-a-test workflow/pages/set/page.md'] : []),
+    ]));
+  }
+  return results.every((r) => r === true) || results.filter((r) => r !== true).join(' | ');
+});
+
+await t('rule-every-rule', 'a file that breaks several rules gets a finding for each (Q5)', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'mode: block\n' });
+  write(dir, 'standards.yml', 'mode: warn\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan standards.yml', 'protected standards.yml']);
+});
+
+await t('rule-protected-beats-generated', 'a protected file listed as generated is still protected', async () => {
+  const { dir, base } = repo({
+    ...PROFILE("  protected:\n    - pattern: 'gen/**'\n      reason: x\n  generated_outputs:\n    - path: gen\n      source: x\n      regeneration_command: null\n"),
+    'gen/out.js': 'x\n',
+  });
+  write(dir, 'gen/out.js', 'y\n');
+  return expectSet(await check(dir, base, ['src/**']), ['protected gen/out.js']);
+});
+
+await t('rule-deleted-protected', 'deleting a protected file is refused (A8)', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'mode: block\n' });
+  remove(dir, 'standards.yml');
+  return expectSet(await check(dir, base, ['**']), ['protected standards.yml']);
+});
+
+const LOCK_PROFILE = PROFILE('  generated_outputs:\n    - path: package-lock.json\n      source: package.json\n      regeneration_command: npm install\n    - path: dist\n      source: src\n      regeneration_command: null\n');
+
+await t('rule-E4-generated-allowed', 'step build: a listed lockfile is allowed and its lines are not counted (E4)', async () => {
+  const { dir, base } = repo({ ...LOCK_PROFILE, 'package-lock.json': '{}\n' });
+  write(dir, 'package-lock.json', lines(2000));
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('rule-E4-generated-unlisted', 'step build: a lockfile that is not listed is outside-plan (E4)', async () => {
+  const { dir, base } = repo({ 'package-lock.json': '{}\n' });
+  write(dir, 'package-lock.json', '{"a":1}\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan package-lock.json']);
+});
+
+await t('rule-E4-generated-folder', 'a generated folder entry covers the files under it (E4, A7)', async () => {
+  const { dir, base } = repo(LOCK_PROFILE);
+  write(dir, 'dist/app.js', lines(1000));
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('rule-generated-in-tests-step', 'step tests: a changed generated file is not-a-test (Q6)', async () => {
+  const { dir, base } = repo({ ...LOCK_PROFILE, 'package-lock.json': '{}\n' });
+  write(dir, 'package-lock.json', '{"a":1}\n');
+  write(dir, 'test/new.test.mjs', 'x\n');
+  return expectSet(await check(dir, base, ['test/**'], 'tests'), ['not-a-test package-lock.json']);
+});
+
+await t('rule-E5-new-test-allowed', 'step build: a new test file is allowed (E5)', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  write(dir, 'test/new.test.mjs', 'n\n');
+  write(dir, 'lib/b.mjs', 'b\n');
+  return expectSet(await check(dir, base, ['src/**', 'test/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('rule-E5-rename-test', 'step build: renaming an old test is refused (E5)', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': lines(20) });
+  git(dir, ['mv', 'test/old.test.mjs', 'test/renamed.test.mjs']);
+  return expectSet(await check(dir, base, ['test/**']), ['test-changed test/old.test.mjs']);
+});
+
+await t('rule-E5-delete-test', 'step build: deleting an old test is refused (E5)', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  remove(dir, 'test/old.test.mjs');
+  return expectSet(await check(dir, base, ['test/**']), ['test-changed test/old.test.mjs']);
+});
+
+await t('rule-tests-step-tests-only', 'step tests: adding and changing test files is allowed, anything else is not-a-test', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  write(dir, 'test/old.test.mjs', 'stronger\n');
+  write(dir, 'test/new.test.mjs', 'n\n');
+  write(dir, 'src/a.mjs', 'changed\n');
+  return expectSet(await check(dir, base, ['src/**', 'test/**'], 'tests'), ['not-a-test src/a.mjs']);
+});
+
+await t('rule-tests-step-delete-test', 'step tests: deleting an old test is refused, with its own wording', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  remove(dir, 'test/old.test.mjs');
+  write(dir, 'test/new.test.mjs', 'n\n');
+  const got = await check(dir, base, ['test/**'], 'tests');
+  const want = [{ code: 'test-changed', file: 'test/old.test.mjs', message: 'test/old.test.mjs is an existing test; this step may add or change tests but not rename or delete them' }];
+  return isDeepStrictEqual(got, want) || JSON.stringify(got);
+});
+
+await t('rule-tests-step-rename-test', 'step tests: renaming an old test is refused under its old name', async () => {
+  const { dir, base } = repo({ 'test/old.test.mjs': 'x\n' });
+  git(dir, ['mv', 'test/old.test.mjs', 'test/renamed.test.mjs']);
+  const got = await check(dir, base, ['test/**'], 'tests');
+  const want = [{ code: 'test-changed', file: 'test/old.test.mjs', message: 'test/old.test.mjs is an existing test; this step may add or change tests but not rename or delete them' }];
+  return isDeepStrictEqual(got, want) || JSON.stringify(got);
+});
+
+await t('rule-test-roots-used', 'with test_roots set, only files under them are tests', async () => {
+  const { dir, base } = repo({ ...PROFILE('  test_roots: [qa]\n'), 'qa/old.mjs': 'x\n', 'test/helper.mjs': 'x\n' });
+  write(dir, 'qa/old.mjs', 'weakened\n');
+  write(dir, 'test/helper.mjs', 'changed\n');
+  return expectSet(await check(dir, base, ['qa/**', 'test/**']), ['test-changed qa/old.mjs']);
+});
+
+await t('rule-nothing-changed', 'no change gives nothing-changed, alone', async () => {
+  const { dir, base } = repo();
+  const got = await check(dir, base, ['src/**']);
+  return (got.length === 1 && got[0].code === 'nothing-changed' && !('file' in got[0])) || JSON.stringify(got);
+});
+
+await t('rule-nothing-changed-generated-only', 'only generated files changed gives nothing-changed (Q3)', async () => {
+  const { dir, base } = repo({ ...LOCK_PROFILE, 'package-lock.json': '{}\n' });
+  write(dir, 'package-lock.json', '{"a":1}\n');
+  const got = await check(dir, base, ['src/**']);
+  return (got.length === 1 && got[0].code === 'nothing-changed') || JSON.stringify(got);
+});
+
+// ── size- : changed lines and the limit (R8, RI2, RI3; Q1, Q4) ─────────────
+
+await t('size-800-passes', '800 changed lines pass: the limit itself passes', async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/big.mjs', lines(800));
+  git(dir, ['add', 'src/big.mjs']);
+  write(dir, 'lib/b.mjs', '');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('size-801-fails', '801 changed lines give too-big with lines and limit', async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/big.mjs', lines(801));
+  git(dir, ['add', 'src/big.mjs']);
+  const got = await check(dir, base, ['src/**']);
+  const f = got.find((x) => x.code === 'too-big');
+  return (got.length === 1 && f?.lines === 801 && f?.limit === 800) || JSON.stringify(got);
+});
+
+await t('size-standards-limit', 'a fail_lines of 500 in standards.yml wins: 500 pass, 501 fail', async () => {
+  const at = repo({ 'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 500 }\n' });
+  write(at.dir, 'src/big.mjs', lines(500));
+  write(at.dir, 'lib/b.mjs', '');
+  const over = repo({ 'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 500 }\n' });
+  write(over.dir, 'src/big.mjs', lines(501));
+  const a = await expectSet(await check(at.dir, at.base, ['src/**']), ['outside-plan lib/b.mjs']);
+  const got = await check(over.dir, over.base, ['src/**']);
+  const b = (got.length === 1 && got[0].code === 'too-big' && got[0].lines === 501 && got[0].limit === 500) || JSON.stringify(got);
+  return (a === true && b === true) || `500: ${a}; 501: ${b}`;
+});
+
+await t('size-rc001-limit', 'the RC-001 alias sets the limit too', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'override:\n  RC-001: { fail_lines: 300 }\n' });
+  write(dir, 'src/big.mjs', lines(301));
+  const got = await check(dir, base, ['src/**']);
+  return (got.length === 1 && got[0].code === 'too-big' && got[0].limit === 300) || JSON.stringify(got);
+});
+
+await t('size-untracked-counted', "an untracked file's lines count, a last line without a newline included (RI2)", async () => {
+  const { dir, base } = repo();
+  write(dir, 'src/a.mjs', lines(798) + 'last');
+  write(dir, 'src/new.mjs', 'one\ntwo\nthree');
+  const got = await check(dir, base, ['src/**']);
+  const f = got.find((x) => x.code === 'too-big');
+  return (got.length === 1 && f?.lines === 803) || JSON.stringify(got);
+});
+
+await t('size-binary-zero', 'a real binary file counts no lines', async () => {
+  const { dir, base } = repo();
+  const bytes = Buffer.alloc(9000);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) % 256;
+  write(dir, 'src/blob.bin', bytes);
+  write(dir, 'src/big.mjs', lines(800));
+  write(dir, 'lib/b.mjs', '');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+await t('size-attribute-hidden', 'a text file marked -diff in .gitattributes still counts its lines (RI3)', async () => {
+  const { dir, base } = repo({ '.gitattributes': '*.txt -diff\n', 'notes.txt': 'a\n' });
+  write(dir, 'notes.txt', lines(900));
+  const got = await check(dir, base, ['notes.txt']);
+  const f = got.find((x) => x.code === 'too-big');
+  return (got.length === 1 && f?.lines === 901) || JSON.stringify(got);
+});
+
+await t('size-attribute-hidden-untracked', 'a new text file marked binary in .gitattributes still counts (RI3)', async () => {
+  const { dir, base } = repo({ '.gitattributes': '*.dat binary\n' });
+  write(dir, 'src/table.dat', lines(801));
+  const got = await check(dir, base, ['src/**']);
+  return (got.length === 1 && got[0].code === 'too-big' && got[0].lines === 801) || JSON.stringify(got);
+});
+
+await t('size-deleted-lines', 'removed lines count', async () => {
+  const { dir, base } = repo({ 'src/old.mjs': lines(801) });
+  remove(dir, 'src/old.mjs');
+  const got = await check(dir, base, ['src/**']);
+  return (got.length === 1 && got[0].code === 'too-big' && got[0].lines === 801) || JSON.stringify(got);
+});
+
+await t('size-rename-edits-only', 'a moved file counts only its edited lines (Q4)', async () => {
+  const { dir, base } = repo({ 'src/r.mjs': lines(900) });
+  mkdirSync(join(dir, 'lib'), { recursive: true });
+  git(dir, ['mv', 'src/r.mjs', 'lib/r.mjs']);
+  write(dir, 'other/b.mjs', '');
+  return expectSet(await check(dir, base, ['src/**', 'lib/**']), ['outside-plan other/b.mjs']);
+});
+
+await t('size-generated-not-counted', 'generated lines are left out of the size (R4)', async () => {
+  const { dir, base } = repo(LOCK_PROFILE);
+  write(dir, 'package-lock.json', lines(700));
+  write(dir, 'src/big.mjs', lines(700));
+  write(dir, 'lib/b.mjs', '');
+  return expectSet(await check(dir, base, ['src/**']), ['outside-plan lib/b.mjs']);
+});
+
+// ── order- : the contract (R9, brief A3) ───────────────────────────────────
+
+await t('order-codes-then-paths', 'findings come in code order, then by path', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'mode: block\n', 'test/t1.test.mjs': 'x\n', 'test/t2.test.mjs': 'x\n' });
+  write(dir, 'z/out.mjs', 'z\n');
+  write(dir, 'b/out.mjs', 'b\n');
+  write(dir, 'standards.yml', 'mode: warn\n');
+  write(dir, 'test/t2.test.mjs', 'y\n');
+  write(dir, 'test/t1.test.mjs', 'y\n');
+  write(dir, 'src/big.mjs', lines(900));
+  const got = (await check(dir, base, ['src/**', 'test/**'])).map((f) => `${f.code}${f.file ? ` ${f.file}` : ''}`);
+  const want = ['outside-plan b/out.mjs', 'outside-plan standards.yml', 'outside-plan z/out.mjs', 'protected standards.yml',
+    'test-changed test/t1.test.mjs', 'test-changed test/t2.test.mjs', 'too-big'];
+  return isDeepStrictEqual(got, want) || got.join(', ');
+});
+
+await t('order-shape-and-copy', 'each finding has exactly the agreed keys and wording (A3)', async () => {
+  const { dir, base } = repo({ 'standards.yml': 'mode: block\n', 'test/old.test.mjs': 'x\n' });
+  write(dir, 'lib/b.mjs', 'b\n');
+  write(dir, 'standards.yml', 'mode: warn\n');
+  write(dir, 'test/old.test.mjs', 'y\n');
+  write(dir, 'src/big.mjs', lines(801));
+  const got = await check(dir, base, ['src/**', 'test/**', 'standards.yml']);
+  const want = [
+    { code: 'outside-plan', file: 'lib/b.mjs', message: "lib/b.mjs isn't in this package's files" },
+    { code: 'protected', file: 'standards.yml', message: "standards.yml is protected and can't be changed" },
+    { code: 'test-changed', file: 'test/old.test.mjs', message: 'test/old.test.mjs is an existing test; a builder may add tests but not change, rename or delete them' },
+    { code: 'too-big', message: 'this change has 806 changed lines, over the limit of 800', lines: 806, limit: 800 },
+  ];
+  return isDeepStrictEqual(got, want) || JSON.stringify(got);
+});
+
+await t('order-not-a-test-copy', 'not-a-test and nothing-changed use the agreed wording (A3)', async () => {
+  const one = repo();
+  write(one.dir, 'src/a.mjs', 'changed\n');
+  const a = await check(one.dir, one.base, ['src/**'], 'tests');
+  const two = repo();
+  const b = await check(two.dir, two.base, ['src/**']);
+  const okA = isDeepStrictEqual(a, [{ code: 'not-a-test', file: 'src/a.mjs', message: "src/a.mjs isn't a test file; this step may only add or change tests" }]);
+  const okB = isDeepStrictEqual(b, [{ code: 'nothing-changed', message: `nothing changed since ${two.base.slice(0, 7)}` }]);
+  return (okA && okB) || `${JSON.stringify(a)} | ${JSON.stringify(b)}`;
+});
+
+// ── Clean-up and totals ────────────────────────────────────────────────────
+
+for (const dir of cleanup) {
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+}
+
+console.log(`\n${passed}/${passed + failed} change checks passed${skipped ? `, ${skipped} skipped on this system` : ''}`);
+if (failed > 0) {
+  console.error(`${failed} check(s) failed`);
+  process.exit(1);
+}

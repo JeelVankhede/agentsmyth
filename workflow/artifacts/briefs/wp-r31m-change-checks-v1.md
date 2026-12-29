@@ -97,7 +97,7 @@ None directly in this piece: nothing calls `checkChange` until WP-R31d. For the 
 
 ## Requirements
 
-See `## Requirement Manifest`.
+See the Requirement Manifest below.
 
 ## Constraints
 
@@ -265,6 +265,7 @@ The draft brief resolved these as assumptions. On review the user asked about th
 - Checkpoint: brief-review
 - Status: approved
 - User's own words (verbatim, this turn): "Approved, move to plan"
+- Edited after approval, 2026-12-29 (Build, Phase 6): the Requirements section's cross-reference "See `## Requirement Manifest`." was reworded to "See the Requirement Manifest below." so `check-artifacts` finds the manifest. Nothing else changed.
 - Approved: 2026-12-29, after Q1–Q8 were answered. The approval covers the brief as amended for Q3–Q8 (A1, A2, A4, A5, R4, R7, R9, RI7 and the new RI10).
 
 ## Exit Gate

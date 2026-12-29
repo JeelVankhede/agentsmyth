@@ -1,0 +1,403 @@
+// checkChange: says, from git and the files on disk alone, whether a package's change stayed inside
+// its plan, left protected files and old tests alone, and kept to the size limit (WP-R31m).
+//
+// Nothing here reads what an agent wrote about its own work. The inputs are the commit the package
+// started from, the files on disk, repo-profile.yaml, standards.yml and the plan's `files`.
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { commandEnv } from './command.mjs';
+import { resolveRoots } from './config.mjs';
+import { parseYaml } from './yaml.mjs';
+
+const PROFILE_REL = 'workflow/config/repo-profile.yaml';
+const STANDARDS_REL = 'standards.yml';
+export const DEFAULT_LIMIT = 800;
+
+// ── Patterns ───────────────────────────────────────────────────────────────
+
+// `*` matches within one folder, `**` any depth including none, `?` one character other than `/`,
+// and every other character is literal. An entry matches the path itself and everything under it,
+// so `docs` and `docs/` both cover `docs/a.md` (brief A6).
+const compiled = new Map();
+
+function toRegex(pattern) {
+  let src = '';
+  const p = pattern.replace(/\/+$/, '');
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*' && p[i + 1] === '*') {
+      if (p[i + 2] === '/') {
+        src += '(?:.*/)?';
+        i += 2;
+      } else {
+        src += '.*';
+        i += 1;
+      }
+    } else if (c === '*') {
+      src += '[^/]*';
+    } else if (c === '?') {
+      src += '[^/]';
+    } else {
+      src += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${src}(?:/.*)?$`);
+}
+
+export function matchPath(pattern, path) {
+  let re = compiled.get(pattern);
+  if (!re) {
+    re = toRegex(pattern);
+    compiled.set(pattern, re);
+  }
+  return re.test(path);
+}
+
+// ── Test files ─────────────────────────────────────────────────────────────
+
+const TEST_FOLDERS = new Set(['test', 'tests', 'spec', '__tests__']);
+const TEST_NAMES = [/^[^/]+\.test\.[^/]+$/, /^[^/]+\.spec\.[^/]+$/, /^[^/]+_test\.[^/]+$/, /^test_[^/]*\.py$/];
+
+// Under paths.test_roots when that is set; otherwise the usual test folders and names (R6).
+export function isTestFile(path, testRoots = []) {
+  if (testRoots.length > 0) return testRoots.some((root) => matchPath(root, path));
+  const parts = path.split('/');
+  const name = parts.pop();
+  return parts.some((folder) => TEST_FOLDERS.has(folder)) || TEST_NAMES.some((re) => re.test(name));
+}
+
+// ── Settings ───────────────────────────────────────────────────────────────
+
+const isMapping = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function readYamlFile(path, rel) {
+  if (!existsSync(path)) return undefined;
+  try {
+    return parseYaml(readFileSync(path, 'utf8'));
+  } catch (err) {
+    throw new Error(`${rel} is not valid YAML: ${err.message}`);
+  }
+}
+
+function listOf(paths, key, field) {
+  const value = paths?.[key];
+  if (value === undefined || value === null) return [];
+  const where = `"paths.${key}"`;
+  if (!Array.isArray(value)) throw new Error(`${PROFILE_REL}: ${where} must be a list`);
+  return value.map((item, i) => {
+    if (field === undefined) {
+      if (typeof item !== 'string') throw new Error(`${PROFILE_REL}: ${where} must be a list of text`);
+      return item;
+    }
+    if (!isMapping(item) || typeof item[field] !== 'string') {
+      throw new Error(`${PROFILE_REL}: "paths.${key}[${i}].${field}" must be text`);
+    }
+    return item[field];
+  });
+}
+
+function failLines(override, id) {
+  const value = isMapping(override?.[id]) ? override[id].fail_lines : undefined;
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${STANDARDS_REL}: "override.${id}.fail_lines" must be a whole number above 0`);
+  }
+  return value;
+}
+
+// Reads only the keys this needs, and checks each one's shape. A missing file means empty lists and
+// the default limit (brief RI6).
+export function readSettings(dir) {
+  const { gitRoot } = resolveRoots(dir);
+  const { configRoot } = resolveRoots(gitRoot);
+  const profile = readYamlFile(join(configRoot, PROFILE_REL), PROFILE_REL);
+  const paths = profile?.paths;
+  if (paths !== undefined && paths !== null && !isMapping(paths)) throw new Error(`${PROFILE_REL}: "paths" must be a mapping`);
+
+  const standards = readYamlFile(join(gitRoot, STANDARDS_REL), STANDARDS_REL);
+  const override = standards?.override;
+  // house-rules reads the old ID RC-001 as the same rule; the current ID wins when both are set.
+  const limit = failLines(override, 'CORE-REVIEW-001') ?? failLines(override, 'RC-001') ?? DEFAULT_LIMIT;
+
+  return {
+    protectedPatterns: listOf(paths, 'protected', 'pattern'),
+    generated: listOf(paths, 'generated_outputs', 'path'),
+    testRoots: listOf(paths, 'test_roots'),
+    limit,
+  };
+}
+
+// ── What changed ───────────────────────────────────────────────────────────
+
+const MAX_BUFFER = 1024 * 1024 * 1024;
+const BINARY_PROBE = 8000;
+
+// git without the variables it exports to hooks (GIT_DIR, GIT_INDEX_FILE…), so a hook can't point
+// the check at another repo (brief RI4).
+function gitEnv() {
+  return commandEnv(process.env, {});
+}
+
+function git(cwd, args, { input, allowFail = false } = {}) {
+  const r = spawnSync('git', args, { cwd, env: gitEnv(), input, maxBuffer: MAX_BUFFER });
+  if (r.error) throw new Error(`checkChange: git could not start: ${r.error.message}`);
+  if (r.status !== 0 && !allowFail) throw new Error(`checkChange: git ${args[0]} failed: ${String(r.stderr).trim()}`);
+  return r;
+}
+
+// The fixed options for every diff: raw names, no colour, no external diff or text conversion, one
+// diff algorithm (others count different lines), submodules always seen, and renames found the same
+// way whatever the person's config says (brief RI1).
+const DIFF = ['-c', 'diff.renames=true', 'diff', '-z', '--no-color', '--no-ext-diff', '--no-textconv', '--diff-algorithm=myers', '--ignore-submodules=none', '-M'];
+
+const hasNul = (buf) => buf.subarray(0, BINARY_PROBE).includes(0);
+
+// Lines as git counts them: a last line without a newline counts.
+function countLines(buf) {
+  if (buf.length === 0) return 0;
+  let n = 0;
+  for (const byte of buf) if (byte === 10) n++;
+  return buf[buf.length - 1] === 10 ? n : n + 1;
+}
+
+function readDisk(top, path) {
+  const full = join(top, path);
+  try {
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) return Buffer.from(readlinkSync(full));
+    if (!st.isFile()) return Buffer.alloc(0);
+    return readFileSync(full);
+  } catch {
+    return Buffer.alloc(0);
+  }
+}
+
+function readBase(top, base, path) {
+  const r = git(top, ['cat-file', 'blob', `${base}:${path}`], { allowFail: true });
+  return r.status === 0 ? r.stdout : Buffer.alloc(0);
+}
+
+// git called the file binary. If neither side has a NUL byte, an attribute such as `-diff` hid a
+// text change, so count it again on copies outside the repo where no attribute can apply (RI3).
+function recount(oldBuf, newBuf) {
+  if (hasNul(oldBuf) || hasNul(newBuf)) return { added: 0, removed: 0 };
+  const tmp = mkdtempSync(join(tmpdir(), 'agentsmyth-change-'));
+  try {
+    writeFileSync(join(tmp, 'old'), oldBuf);
+    writeFileSync(join(tmp, 'new'), newBuf);
+    writeFileSync(join(tmp, 'attributes'), '');
+    const r = spawnSync('git', ['-c', `core.attributesFile=${join(tmp, 'attributes')}`, 'diff', '--no-index', '--numstat', '--no-color', '--no-ext-diff', '--no-textconv', '--diff-algorithm=myers', 'old', 'new'], {
+      cwd: tmp, env: { ...gitEnv(), GIT_ATTR_NOSYSTEM: '1' }, encoding: 'utf8', maxBuffer: MAX_BUFFER,
+    });
+    const [added, removed] = String(r.stdout).split('\t');
+    return { added: Number(added) || 0, removed: Number(removed) || 0 };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const split0 = (buf) => buf.toString('utf8').split('\0');
+
+function globalExcludes(top) {
+  const r = git(top, ['config', '--global', '--path', '--get', 'core.excludesFile'], { allowFail: true });
+  const configured = r.status === 0 ? r.stdout.toString('utf8').trim() : '';
+  if (configured) return resolve(configured);
+  const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return join(xdg, 'git', 'ignore');
+}
+
+const samePath = (a, b) => {
+  const norm = (p) => {
+    try { return realpathSync.native(p); } catch { return resolve(p); }
+  };
+  const x = norm(a);
+  const y = norm(b);
+  return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+};
+
+// Untracked files git hides, kept hidden only when the rule doing it was already a line of a
+// .gitignore at the starting commit, or is in the person's own global excludes file. Anything hidden
+// another way (.git/info/exclude, a new .gitignore, a line added to an old one, an excludes file set
+// in the copy's own config) is returned as an untracked file (brief RI10, Q8).
+function untrustedIgnored(top, base) {
+  const ignored = split0(git(top, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).stdout).filter(Boolean);
+  if (ignored.length === 0) return [];
+  const startingIgnores = new Set(split0(git(top, ['ls-tree', '-r', '-z', '--name-only', base]).stdout).filter((p) => p === '.gitignore' || p.endsWith('/.gitignore')));
+  const personal = globalExcludes(top);
+  // The starting version's lines, trailing spaces trimmed as git trims them.
+  const baseLines = new Map();
+  const startingRule = (source, pattern) => {
+    if (!baseLines.has(source)) {
+      baseLines.set(source, new Set(readBase(top, base, source).toString('utf8').split('\n').map((l) => l.trimEnd())));
+    }
+    return baseLines.get(source).has(pattern.trimEnd());
+  };
+  const trusted = ({ source, pattern }) => (startingIgnores.has(source)
+    ? startingRule(source, pattern)
+    : samePath(isAbsolute(source) ? source : join(top, source), personal));
+
+  // check-ignore -v -z prints source, line, pattern and path for each path, in input order.
+  const decide = (paths) => {
+    const out = split0(git(top, ['check-ignore', '-v', '-z', '--no-index', '--stdin'], { input: paths.join('\0') + '\0', allowFail: true }).stdout);
+    const rules = new Map();
+    for (let i = 0; i + 3 < out.length; i += 4) rules.set(out[i + 3], { source: out[i], pattern: out[i + 2] });
+    return paths.filter((p) => !rules.has(p) || !trusted(rules.get(p)));
+  };
+
+  const result = [];
+  for (const entry of decide(ignored)) {
+    if (!entry.endsWith('/')) {
+      result.push(entry);
+      continue;
+    }
+    // A hidden folder: look at each file in it, since a starting rule may still cover some of them.
+    const inside = split0(git(top, ['ls-files', '-z', '--others', '--', entry]).stdout).filter(Boolean);
+    if (inside.length) result.push(...decide(inside));
+  }
+  return result;
+}
+
+// Every file that differs between `base` and the files on disk: `[{ path, status, from?, added,
+// removed }]`, sorted by path. status is A, M, D or R; a rename carries its old name in `from`.
+export function listChanges(dir, base) {
+  const probe = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, env: gitEnv(), encoding: 'utf8' });
+  if (probe.error || probe.status !== 0) throw new Error(`checkChange: ${dir} is not inside a git work tree`);
+  const top = probe.stdout.trim();
+  const sha = git(top, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { allowFail: true });
+  if (sha.status !== 0) throw new Error(`checkChange: base "${base}" is not a commit in ${top}`);
+  const baseSha = sha.stdout.toString('utf8').trim();
+
+  const entries = new Map();
+  const names = split0(git(top, [...DIFF, '--name-status', baseSha]).stdout);
+  for (let i = 0; i < names.length; i++) {
+    const code = names[i];
+    if (!code) continue;
+    const kind = code[0];
+    if (kind === 'R' || kind === 'C') {
+      const from = names[++i];
+      const to = names[++i];
+      entries.set(to, kind === 'R' ? { path: to, status: 'R', from } : { path: to, status: 'A' });
+    } else {
+      const path = names[++i];
+      entries.set(path, { path, status: kind === 'A' || kind === 'D' ? kind : 'M' });
+    }
+  }
+
+  const stats = split0(git(top, [...DIFF, '--numstat', baseSha]).stdout);
+  for (let i = 0; i < stats.length; i++) {
+    const head = stats[i];
+    if (!head) continue;
+    const [added, removed, path0] = head.split('\t');
+    let path = path0;
+    if (path === '') {
+      i += 2;
+      path = stats[i];
+    }
+    const entry = entries.get(path);
+    if (!entry) continue;
+    if (added === '-') {
+      const oldBuf = entry.status === 'A' ? Buffer.alloc(0) : readBase(top, baseSha, entry.from ?? path);
+      const newBuf = entry.status === 'D' ? Buffer.alloc(0) : readDisk(top, path);
+      Object.assign(entry, recount(oldBuf, newBuf));
+    } else {
+      entry.added = Number(added);
+      entry.removed = Number(removed);
+    }
+  }
+
+  const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
+  for (const path of [...untracked, ...untrustedIgnored(top, baseSha)]) {
+    if (entries.has(path)) continue;
+    const buf = readDisk(top, path);
+    entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });
+  }
+
+  const list = [...entries.values()].map((e) => ({ added: 0, removed: 0, ...e }));
+  list.base = baseSha;
+  return list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+// ── The check ──────────────────────────────────────────────────────────────
+
+const STEPS = new Set(['tests', 'build']);
+
+// Never changed by a builder or by the session that writes the tests, besides paths.protected.
+const ALWAYS_PROTECTED = ['standards.yml', 'workflow/config', 'workflow/checks', 'workflow/pages'];
+
+export const CODES = ['nothing-changed', 'outside-plan', 'protected', 'test-changed', 'not-a-test', 'too-big'];
+
+const MESSAGES = {
+  'outside-plan': (f) => `${f} isn't in this package's files`,
+  protected: (f) => `${f} is protected and can't be changed`,
+  'test-changed': (f) => `${f} is an existing test; a builder may add tests but not change, rename or delete them`,
+  'test-deleted': (f) => `${f} is an existing test; this step may add or change tests but not rename or delete them`,
+  'not-a-test': (f) => `${f} isn't a test file; this step may only add or change tests`,
+};
+
+// Returns [] or findings `{ code, file, message }` (too-big: `{ code, message, lines, limit }`), in
+// CODES order and then by path. A file gets a finding for every rule it breaks. Throws when nothing
+// can be judged (brief RI7).
+export function checkChange({ dir, base, files, step } = {}) {
+  if (!STEPS.has(step)) throw new Error(`checkChange: step must be "tests" or "build", not ${JSON.stringify(step)}`);
+  if (!Array.isArray(files) || files.some((f) => typeof f !== 'string')) throw new Error('checkChange: files must be a list of text');
+  if (typeof dir !== 'string' || typeof base !== 'string') throw new Error('checkChange: dir and base must be text');
+  const settings = readSettings(dir);
+  const changes = listChanges(dir, base);
+
+  const any = (patterns, path) => patterns.some((p) => matchPath(p, path));
+  const generated = (path) => any(settings.generated, path);
+  const isTest = (path) => isTestFile(path, settings.testRoots);
+  const protectedPatterns = [...ALWAYS_PROTECTED, ...settings.protectedPatterns];
+
+  // Generated files alone aren't the package's work (brief A2). A protected file is never
+  // "nothing", even when it is also listed as generated.
+  const counts = (path) => !generated(path) || any(protectedPatterns, path);
+  const work = changes.filter((c) => counts(c.path) || (c.from !== undefined && counts(c.from)));
+  if (work.length === 0) {
+    return [{ code: 'nothing-changed', message: `nothing changed since ${changes.base.slice(0, 7)}` }];
+  }
+
+  const findings = [];
+  const add = (code, file, message = MESSAGES[code](file)) => {
+    if (!findings.some((f) => f.code === code && f.file === file)) findings.push({ code, file, message });
+  };
+
+  // A rename is judged under both names: its old name as a deletion, its new one as an addition.
+  const touched = [];
+  for (const c of changes) {
+    if (c.status === 'R') {
+      touched.push({ path: c.from, kind: 'D' }, { path: c.path, kind: 'A' });
+    } else {
+      touched.push({ path: c.path, kind: c.status });
+    }
+  }
+
+  for (const { path, kind } of touched) {
+    const gen = generated(path);
+    if (!gen && !any(files, path)) add('outside-plan', path);
+    if (any(protectedPatterns, path)) add('protected', path);
+    if (step === 'build') {
+      // A builder may add a test, but not change, rename or delete one (E5). Generated files are
+      // allowed in this step whether or not the plan names them (E4).
+      if (kind !== 'A' && isTest(path)) add('test-changed', path);
+    } else if (!isTest(path)) {
+      // The tests step may only add or change test files, generated files included (brief Q6).
+      add('not-a-test', path);
+    } else if (kind === 'D') {
+      add('test-changed', path, MESSAGES['test-deleted'](path));
+    }
+  }
+
+  // Added plus removed lines over every changed file that isn't generated (brief R8, Q1).
+  const lines = changes.filter((c) => !generated(c.path)).reduce((n, c) => n + c.added + c.removed, 0);
+  if (lines > settings.limit) {
+    findings.push({ code: 'too-big', message: `this change has ${lines} changed lines, over the limit of ${settings.limit}`, lines, limit: settings.limit });
+  }
+
+  const rank = (f) => CODES.indexOf(f.code);
+  return findings.sort((a, b) => rank(a) - rank(b) || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+}
