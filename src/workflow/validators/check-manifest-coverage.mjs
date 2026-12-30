@@ -81,11 +81,20 @@ for (const file of artifactFiles) {
   }
 
   const slug = parsed.frontmatter.slug;
-  const taskCandidates = listFiles(`${artifactsDir}/tasks`).filter((f) =>
-    new RegExp(`/${slug}-v[0-9]+(?:-p[0-9]+)?\\.md$`).test(f)
-  );
+  // A review of version N is judged only against the slug's tasks of version N or lower, every
+  // -p<P> part included. A review cannot be judged against a task written after it: merging every
+  // version made a slug's v1 review fail on IDs only its v2 task touched, so a versioned slug could
+  // never pass. A review with no usable version keeps the old behavior and is
+  // compared with every task of the slug.
+  const reviewVersion = Number(parsed.frontmatter.version);
+  const versioned = Number.isInteger(reviewVersion) && reviewVersion > 0;
+  const taskCandidates = listFiles(`${artifactsDir}/tasks`).filter((f) => {
+    const m = f.match(new RegExp(`/${slug}-v([0-9]+)(?:-p[0-9]+)?\\.md$`));
+    return m !== null && (!versioned || Number(m[1]) <= reviewVersion);
+  });
   if (taskCandidates.length === 0) {
-    errors.push(`${file} has no corresponding task in ${artifactsDir}/tasks/ — cannot verify manifest coverage`);
+    const scope = versioned ? ` at version ${reviewVersion} or lower` : '';
+    errors.push(`${file} has no corresponding task in ${artifactsDir}/tasks/${scope} — cannot verify manifest coverage`);
     continue;
   }
 

@@ -2,17 +2,18 @@
 // WP-R31m: checkChange says, from git and the files on disk alone, whether a package's change stayed
 // inside its plan, left protected files and old tests alone, and kept to the size limit.
 //
-// Written before the feature (plan Phase 1), so every check below failed first. Each check builds
+// The regression checks run against the previous implementation first. Each check builds
 // its own scratch repo under the OS temp folder. Checks that expect a change to be allowed also make
 // one deliberate change outside the plan, so a checkChange that finds nothing can't pass them.
 //
 // The suite runs with an empty global git config and no system config, so the person's own git
 // settings can't change a result. Checks that need a hostile setting write it into the scratch
 // repo's own config.
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, statSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -85,8 +86,8 @@ function remove(dir, rel) {
 const lines = (n, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}\n`).join('');
 
 // A repo with the given files committed as the base. Returns { dir, base }.
-function repo(files = {}) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'am-change-')));
+function repo(files = {}, parent = tmpdir()) {
+  const dir = realpathSync(mkdtempSync(join(parent, 'am-change-')));
   cleanup.push(dir);
   git(dir, ['init', '-q']);
   for (const [k, v] of [['user.email', 't@example.com'], ['user.name', 't'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) {
@@ -329,7 +330,21 @@ await t('list-hostile-config', 'quotePath, colour, an external diff and a textco
   write(dir, 'src/a.mjs', lines(801));
   const got = brief(await check(dir, base, ['src/a.mjs']));
   const want = ['outside-plan src/ü file.mjs', 'too-big'];
-  return isDeepStrictEqual(got, want) || got.join(', ');
+  if (!isDeepStrictEqual(got, want)) return got.join(', ');
+  // Review F4: a limit of 1 must not split two edited moves, staged or not. Unchanged
+  // moves pair by exact content whatever the limit, so these are edited.
+  const { listChanges } = await mod();
+  const moves = repo({ 'mv/one': lines(50, 'one'), 'mv/two': lines(50, 'two') });
+  git(moves.dir, ['config', 'diff.renameLimit', '1']);
+  for (const name of ['one', 'two']) {
+    remove(moves.dir, 'mv/' + name);
+    write(moves.dir, 'mv/' + name + '.moved', lines(49, name) + 'edit\n');
+  }
+  const pairs = [record('mv/one.moved', 'R', 1, 1, 'mv/one'), record('mv/two.moved', 'R', 1, 1, 'mv/two')];
+  const unstaged = [...listChanges(moves.dir, moves.base)];
+  git(moves.dir, ['add', '-A']);
+  const staged = [...listChanges(moves.dir, moves.base)];
+  return (isDeepStrictEqual(unstaged, pairs) && isDeepStrictEqual(staged, pairs)) || JSON.stringify({ unstaged, staged });
 });
 
 // A change whose line count differs by diff algorithm: 24 + 21 with git's default, 62 + 59 with
@@ -822,6 +837,833 @@ await t('order-not-a-test-copy', 'not-a-test and nothing-changed use the agreed 
   const okA = isDeepStrictEqual(a, [{ code: 'not-a-test', file: 'src/a.mjs', message: "src/a.mjs isn't a test file; this step may only add or change tests" }]);
   const okB = isDeepStrictEqual(b, [{ code: 'nothing-changed', message: `nothing changed since ${two.base.slice(0, 7)}` }]);
   return (okA && okB) || `${JSON.stringify(a)} | ${JSON.stringify(b)}`;
+});
+
+// ── WP-R31m v2 regressions ────────────────────────────────────────────────
+
+async function localUnderHook(run) {
+  const { dir, base } = repo({
+    ...PROFILE('  protected:\n    - pattern: src/a.mjs\n'),
+    'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 5 }\n',
+  });
+  write(dir, 'src/a.mjs', lines(10));
+  const foreign = repo().dir;
+  const hook = {
+    GIT_DIR: join(foreign, '.git'),
+    GIT_WORK_TREE: foreign,
+    GIT_INDEX_FILE: join(foreign, '.git', 'index'),
+  };
+  const nested = join(dir, 'src');
+  const clean = await run(nested, base);
+  const saved = Object.entries(hook).map(([key]) => [key, process.env[key]]);
+  try {
+    Object.assign(process.env, hook);
+    const actual = await run(nested, base);
+    for (const [key, value] of Object.entries(hook)) assert.equal(process.env[key], value);
+    assert.deepEqual(actual, clean, JSON.stringify({ clean, actual }));
+    return actual;
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+await t('env-D1-local-settings', 'nested settings survive a foreign hook', async () => {
+  const { readSettings } = await mod();
+  const actual = await localUnderHook(readSettings);
+  return actual.limit === 5 && isDeepStrictEqual(actual.protectedPatterns, ['src/a.mjs']);
+});
+
+function expectSize(findings, count, limit = 800) {
+  const size = findings.find(f => f.code === 'too-big');
+  assert.equal(size?.lines, count);
+  assert.equal(size.limit, limit);
+}
+
+await t('env-D1-local-findings', 'local protection and 11 lines over 5', async () => {
+  const actual = await localUnderHook((dir, base) => check(dir, base, ['src/a.mjs']));
+  expectSize(actual, 11, 5);
+  return expectSet(actual, ['protected src/a.mjs', 'too-big']);
+});
+
+const generatedTest = 'test/generated/case.test.js';
+const generatedProfile = '  generated_outputs:\n    - path: test/generated\n';
+
+await t('rule-D2-generated-test', 'generated tests are refused under both detectors', async () => {
+  const results = [];
+  for (const roots of ['', '  test_roots: [test]\n']) {
+    const { dir, base } = repo(PROFILE(generatedProfile + roots));
+    write(dir, generatedTest, 'generated\n');
+    assert.equal(expectSet(await check(dir, base, ['test'], 'tests'), ['nothing-changed']), true);
+    write(dir, 'test/real.test.js', 'real\n');
+    assert.deepEqual(await check(dir, base, ['test/real.test.js']), []);
+    results.push(brief(await check(dir, base, ['test'], 'tests')));
+  }
+  return isDeepStrictEqual(results, Array(2).fill(['not-a-test ' + generatedTest])) || JSON.stringify(results);
+});
+
+await t('rule-D2-overlap', 'protected generated test deletion keeps all three findings', async () => {
+  const { dir, base } = repo({
+    ...PROFILE(generatedProfile + '  protected:\n    - pattern: test/generated\n'),
+    [generatedTest]: 'old\n',
+  });
+  remove(dir, generatedTest);
+  const findings = await check(dir, base, ['test'], 'tests');
+  assert.equal(findings.find(f => f.code === 'test-changed')?.message,
+    generatedTest + ' is an existing test; this step may add or change tests but not rename or delete them');
+  return expectSet(findings, ['protected ' + generatedTest, 'test-changed ' + generatedTest, 'not-a-test ' + generatedTest]);
+});
+
+const specialNames = { skipWhen: IS_WIN, skipReason: 'Windows rejects control characters in filenames' };
+const states = ['unstaged', 'staged', 'committed'];
+
+function stage(dir, state, force = false) {
+  if (force && state !== 'unstaged') git(dir, ['add', '-f', 'old']);
+  if (state === 'staged') git(dir, ['add', '-A']);
+  if (state === 'committed') commitAll(dir);
+}
+
+function record(path, status, added, removed, from) {
+  return { path, status, added, removed, ...(from ? { from } : {}) };
+}
+
+await t('list-D3-numstat-paths', 'full paths and counts across all states', async () => {
+  const { listChanges } = await mod();
+  const results = [];
+  for (const state of states) {
+    const { dir, base } = repo();
+    const path = 'src/a\tb.js';
+    write(dir, path, lines(901));
+    stage(dir, state);
+    results.push([listChanges(dir, base)[0], brief(await check(dir, base, [path]))]);
+  }
+  const old = 'old\tname';
+  const dest = 'new\n\tname';
+  const { dir, base } = repo({ [old]: lines(50), 'src/a': 'old\n' });
+  remove(dir, old);
+  write(dir, dest, lines(49) + 'edit\n');
+  write(dir, '\tfirst', lines(47));
+  write(dir, 'src/a', 'new\n');
+  write(dir, 'src/a\tb', lines(901));
+  write(dir, 'src/binary', Buffer.from([0, 1]));
+  write(dir, 'src/next', 'one\n');
+  commitAll(dir);
+  const actual = [...listChanges(dir, base)];
+  const expected = [
+    record('\tfirst', 'A', 47, 0), record(dest, 'R', 1, 1, old),
+    record('src/a', 'M', 1, 1), record('src/a\tb', 'A', 901, 0),
+    record('src/binary', 'A', 0, 0), record('src/next', 'A', 1, 0),
+  ];
+  const wanted = states.map(() => [record('src/a\tb.js', 'A', 901, 0), ['too-big']]);
+  return (isDeepStrictEqual(results, wanted) && isDeepStrictEqual(actual, expected)) || JSON.stringify({ results, actual });
+}, specialNames);
+
+// Substitute only the selected Git responses in a fresh process, before importing the library.
+function observeGit(observer, input) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import {createRequire,syncBuiltinESMExports} from "node:module";' +
+    'import assert from "node:assert/strict";' +
+    'const git = createRequire(import.meta.url)("node:child_process");' +
+    'const fs = createRequire(import.meta.url)("node:fs");' +
+    'const path = createRequire(import.meta.url)("node:path");' +
+    'const run = git.spawnSync;' +
+    'const input = JSON.parse(fs.readFileSync(0,"utf8"));' +
+    'await (' + observer + ')();',
+  ], { input: JSON.stringify({ ...input, url: pathToFileURL(CHANGE).href }), encoding: 'utf8' });
+  if (child.status !== 0) throw new Error(child.stderr?.split('\n').find(line => line.includes('AssertionError')) || child.stderr || child.error);
+  return JSON.parse(child.stdout);
+}
+
+await t('list-D3-numstat-stream', 'portable NUL framing and invalid statistics', () => {
+  const { dir, base } = repo();
+  const result = observeGit(async () => {
+    const name = 'src/a\tb\nc.js';
+    let stats = '901\t0\t' + name + '\0';
+    git.spawnSync = (cmd, args, options) => {
+      if (args.includes('--name-status')) return { status: 0, stdout: Buffer.from('A\0' + name + '\0') };
+      if (args.includes('--numstat')) return { status: 0, stdout: Buffer.from(stats) };
+      return run(cmd, args, options);
+    };
+    syncBuiltinESMExports();
+    const { listChanges } = await import(input.url);
+    const read = () => listChanges(input.dir, input.base);
+    const actual = read()[0];
+    assert.equal(actual.path, name);
+    assert.equal(actual.added, 901, 'portable path got ' + actual.added + ' additions');
+    assert.equal(actual.removed, 0);
+    for (stats of ['1\t0\t\0old\0', '1\t0\tunknown\0', 'x\t0\t' + name + '\0', '']) {
+      assert.throws(read, e => e instanceof Error && e.cause instanceof Error);
+    }
+    console.log('true');
+  }, { dir, base });
+  return result;
+});
+
+await t('ignore-D6-tab-rule', 'a changed tab rule exposes 801 lines', async () => {
+  const { dir, base } = repo({ '.gitignore': 'secret\t\n' });
+  write(dir, '.gitignore', 'secret\n');
+  write(dir, 'secret', lines(801));
+  const findings = await check(dir, base, ['.gitignore']);
+  const result = expectSet(findings, ['outside-plan secret', 'too-big']);
+  if (result !== true) return result;
+  expectSize(findings, 803);
+  return true;
+});
+
+await t('ignore-D6-starting-lines', 'Git whitespace and starting source survive a commit', async () => {
+  const { listChanges } = await mod();
+  const suffixes = ['\t', '\v', '\f', '\xa0', '\u2028', '\u2029', '\r\r', '\r  '];
+  const near = suffixes.map((_, i) => 'near' + i);
+  const rules = '\ufeffbom\r\nplain   \r\nspace\\    \npaired\\\\  \n' +
+    suffixes.map((s, i) => 'keep' + i + s + '\n').join('');
+  const { dir, base } = repo({ '.gitignore': rules + near.map((n, i) => n + suffixes[i] + '\n').join('') + 'end\r' });
+  write(dir, '.gitignore', rules + near.join('\n') + '\nend\r');
+  for (const file of ['bom', 'plain', 'end', ...near]) write(dir, file, 'x\n');
+  if (!IS_WIN) {
+    write(dir, 'space ', 'x\n');
+    write(dir, 'paired\\', 'x\n');
+    for (const [i, suffix] of suffixes.entries()) write(dir, 'keep' + i + suffix.replace(/\r$/, '').replace(/ +$/, ''), 'x\n');
+  }
+  const paths = () => listChanges(dir, base).map(c => c.path);
+  const before = paths();
+  commitAll(dir);
+  const after = paths();
+  const expected = ['.gitignore', ...near];
+  return (isDeepStrictEqual(before, expected) && isDeepStrictEqual(after, expected)) || JSON.stringify({ before, after });
+});
+
+await t('match-D7-line-terminators', 'wildcards and configured roots cover all four terminators', async () => {
+  const { matchPath, isTestFile } = await mod();
+  assert.ok(matchPath('**/f', 'f'));
+  assert.ok(matchPath('a**b', 'ab'));
+  assert.ok(matchPath('a[1].js', 'a[1].js'));
+  assert.ok(!matchPath('a[1].js', 'a1.js'));
+  assert.ok(!matchPath('a*b', 'a/b'));
+  assert.ok(!matchPath('a?b', 'a/b'));
+  const misses = [];
+  for (const ch of ['\n', '\r', '\u2028', '\u2029']) {
+    for (const [pattern, path] of [['dir', 'dir/a' + ch + 'b'], ['**/f', ch + '/f'], ['a**b', 'a' + ch + 'b']]) {
+      if (!matchPath(pattern, path) || !isTestFile(path, [pattern])) misses.push([pattern, path]);
+    }
+    assert.ok(matchPath('a*b', 'a' + ch + 'b'));
+    assert.ok(matchPath('a?b', 'a' + ch + 'b'));
+  }
+  return !misses.length || JSON.stringify(misses);
+});
+
+await t('rule-D7-protected-newline', 'both steps protect an explicitly planned newline path', async () => {
+  const path = 'workflow/config/one\nfile.yml';
+  const { dir, base } = repo({ [path]: 'old\n' });
+  write(dir, path, 'new\n');
+  const results = [];
+  for (const step of ['build', 'tests']) results.push(brief(await check(dir, base, [path], step)));
+  return isDeepStrictEqual(results, [['protected ' + path], ['not-a-test ' + path, 'protected ' + path]]) || JSON.stringify(results);
+}, specialNames);
+
+function move(state, edit = false, duplicate = false, renames = 'false') {
+  const { dir, base } = repo({ old: lines(501), ...(duplicate ? { twin: lines(501) } : {}) });
+  git(dir, ['config', 'diff.renames', renames]);
+  remove(dir, 'old');
+  if (duplicate) remove(dir, 'twin');
+  write(dir, 'new', edit === 'rewrite' ? lines(501, 'other') : edit ? lines(500) + 'edit\n' : lines(501));
+  stage(dir, state);
+  return { dir, base };
+}
+
+await t('list-D4-unstaged-move', 'Git pairs pure and edited moves but keeps rewrites separate', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    for (const edit of [false, true, 'rewrite']) {
+      const { dir, base } = move(state, edit);
+      const changes = listChanges(dir, base);
+      const expected = edit === 'rewrite'
+        ? [record('new', 'A', 501, 0), record('old', 'D', 0, 501)]
+        : [record('new', 'R', Number(edit), Number(edit), 'old')];
+      if (!isDeepStrictEqual([...changes], expected)) failures.push([state, changes, changes.reduce((sum, c) => sum + c.added + c.removed, 0)]);
+      if (edit === 'rewrite') expectSize(await check(dir, base, ['**']), 1002);
+    }
+    const { dir, base } = move(state, false, true);
+    const [pair, deletion] = listChanges(dir, base);
+    if (pair.status !== 'R' || !['old', 'twin'].includes(pair.from)) {
+      failures.push([state, pair, deletion]);
+      continue;
+    }
+    assert.deepEqual(pair, record('new', 'R', 0, 0, pair.from), JSON.stringify(pair));
+    assert.deepEqual(deletion, record(pair.from === 'old' ? 'twin' : 'old', 'D', 0, 501), JSON.stringify(deletion));
+  }
+  // The index already offers a similar destination. Give Git the recovered
+  // exact match too, alongside an ordinary addition and a trusted exclusion.
+  const { dir, base } = repo({ old: lines(501), '.gitignore': 'excluded\n' });
+  git(dir, ['rm', '-q', 'old']);
+  write(dir, 'similar', lines(500));
+  git(dir, ['add', 'similar']);
+  write(dir, '.git/info/exclude', 'exact\n');
+  write(dir, 'exact', lines(501));
+  write(dir, 'extra', 'a\nb\nc');
+  write(dir, 'excluded', lines(501));
+  assert.deepEqual([...listChanges(dir, base)], [
+    record('exact', 'R', 0, 0, 'old'), record('extra', 'A', 3, 0), record('similar', 'A', 500, 0),
+  ]);
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('rule-D4-move-findings', 'both names are judged under each rename setting', async () => {
+  const failures = [];
+  for (const state of states) {
+    for (const setting of ['true', 'false', 'copies']) {
+      const { dir, base } = move(state, false, false, setting);
+      for (const name of ['old', 'new']) {
+        const actual = brief(await check(dir, base, [name]));
+        if (!isDeepStrictEqual(actual, ['outside-plan ' + (name === 'old' ? 'new' : 'old')])) failures.push([state, setting, actual]);
+      }
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+function recreate(state, before, after, ignored = false) {
+  const { dir, base } = repo({ old: before });
+  git(dir, ['rm', '-q', 'old']);
+  if (ignored) write(dir, '.git/info/exclude', 'old\n');
+  write(dir, 'old', after);
+  if (state === 'committed' && before === after) {
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '--allow-empty', '-qm', 'restored']);
+  } else {
+    stage(dir, state, ignored);
+  }
+  return { dir, base };
+}
+
+await t('list-D5-recreated-path', 'replacement, restoration and extension count once', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    for (const [before, after, expected, ignored] of [
+      ['old\n', lines(801), [record('old', 'M', 801, 1)]],
+      [lines(501), lines(501), []],
+      [lines(501), lines(801), [record('old', 'M', 300, 0)]],
+      [lines(501), lines(801), [record('old', 'M', 300, 0)], true],
+    ]) {
+      const { dir, base } = recreate(state, before, after, ignored);
+      const changes = listChanges(dir, base);
+      if (!isDeepStrictEqual([...changes], expected)) failures.push([state, ignored, changes]);
+      if (before === after) {
+        assert.deepEqual(brief(await check(dir, base, ['old'])), ['nothing-changed']);
+        write(dir, 'empty', '');
+        write(dir, 'other', 'one\ntwo');
+        assert.deepEqual([...listChanges(dir, base)], [record('empty', 'A', 0, 0), record('other', 'A', 2, 0)]);
+      }
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('size-D5-replacement', 'replacement costs 802 against 800', async () => {
+  const results = [];
+  for (const state of states) {
+    const { dir, base } = recreate(state, 'old\n', lines(801));
+    const findings = await check(dir, base, ['old']);
+    results.push(findings);
+    if (findings.length) expectSize(findings, 802);
+  }
+  return results.every(f => expectSet(f, ['too-big']) === true) || JSON.stringify(results);
+});
+
+// Observe real Git calls in a child so the runner's own imports stay untouched.
+function isolationFixture(fail) {
+  const main = repo({ old: 'old\n', partial: 'base\n', staged: 'base\n', '.gitignore': 'excluded\n' });
+  const dir = join(main.dir, '..', 'linked-' + main.dir.split(sep).at(-1));
+  cleanup.push(dir);
+  git(main.dir, ['worktree', 'add', '-q', '--detach', dir, main.base]);
+  git(dir, ['config', 'core.splitIndex', 'true']);
+  git(dir, ['config', 'diff.renames', 'false']);
+  git(dir, ['config', 'diff.algorithm', 'histogram']);
+  git(dir, ['config', 'core.hooksPath', join(main.dir, 'hooks')]);
+  const marker = join(main.dir, 'marker');
+  const hook = 'hooks/post-index-change';
+  write(main.dir, hook, '#!/bin/sh\necho fired >> "' + marker + '"\n');
+  chmodSync(join(main.dir, hook), 0o755);
+  write(dir, 'partial', 'staged\n');
+  write(dir, 'staged', 'staged\n');
+  git(dir, ['add', 'partial', 'staged']);
+  assert.match(readFileSync(marker, 'utf8'), /fired/);
+  remove(main.dir, 'marker');
+  write(dir, 'partial', 'disk\n');
+  remove(dir, 'old');
+  const dest = IS_WIN ? '[new]' : ':new[\n\t]';
+  write(dir, dest, 'unrelated\n');
+  write(dir, 'excluded', 'ignored\n');
+  const temp = mkdtempSync(join(home, 'scratch-'));
+  const locate = key => git(dir, ['rev-parse', '--path-format=absolute', '--git-path', key]).trim();
+  const index = locate('index');
+  const objects = locate('objects');
+  const shared = git(dir, ['rev-parse', '--shared-index-path']).trim();
+  assert.ok(shared, 'fixture requires a split index');
+  git(dir, ['config', 'core.fsmonitor', join(main.dir, hook)]);
+  const snapshot = () => {
+    const tree = root => readdirSync(root, { recursive: true }).sort().map(name => {
+      const file = join(root, name);
+      const stat = statSync(file);
+      return [name, stat.mode, stat.isFile() ? readFileSync(file) : null];
+    });
+    return {
+      worktree: tree(dir), objects: tree(objects), index: readFileSync(index),
+      shared: tree(dirname(index)), hooks: tree(join(main.dir, 'hooks')),
+      config: readFileSync(locate('config')), cached: git(dir, ['-c', 'core.fsmonitor=false', 'diff', '--cached', '--raw', '-z']),
+      marker: existsSync(marker),
+    };
+  };
+  const before = snapshot();
+  const result = observeGit(async () => {
+    const calls = [];
+    let wrote = false;
+    let injected = false;
+    Object.assign(process.env, { TMPDIR: input.temp, TEMP: input.temp, TMP: input.temp });
+    for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
+      process.env[key] = path.join(input.temp, 'foreign');
+    }
+    git.spawnSync = (cmd, args, options) => {
+      const { GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects } = options.env;
+      calls.push({ args, index, objects, paths: String(options.input ?? '').split('\0') });
+      if (input.fail && wrote && args.includes('--numstat')) {
+        const failed = run(cmd, args.map(arg => arg === input.base ? 'missing-commit' : arg), options);
+        injected = failed.status === 128;
+        return failed;
+      }
+      const result = run(cmd, args, options);
+      if (args.includes('add') && index && result.status === 0) {
+        assert.ok(index.startsWith(input.temp + path.sep) && objects.startsWith(input.temp + path.sep));
+        assert.notDeepEqual(fs.readFileSync(index), fs.readFileSync(input.index));
+        wrote = true;
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    const { listChanges } = await import(input.url);
+    let changes, error;
+    try {
+      changes = listChanges(input.dir, input.base);
+    } catch (err) {
+      error = { message: err.message, cause: !!err.cause, isError: err instanceof Error };
+    }
+    assert.deepEqual(fs.readdirSync(input.temp), []);
+    console.log(JSON.stringify({ calls, changes, error, wrote, injected }));
+  }, { dir, base: main.base, temp, fail, index });
+  assert.deepEqual(snapshot(), before);
+  assert.equal(existsSync(marker), false);
+  return { ...result, temp, dest };
+}
+
+await t('list-RI11-isolated-index', 'one private add and both diffs share scratch storage', () => {
+  const { calls, changes, wrote, temp, dest } = isolationFixture(false);
+  assert.deepEqual(changes, [
+    record(dest, 'A', 1, 0), record('old', 'D', 0, 1), record('partial', 'M', 1, 1), record('staged', 'M', 1, 1),
+  ]);
+  if (!wrote) return 'no private add';
+  const adds = calls.filter(c => c.args.includes('add'));
+  assert.equal(adds.length, 1);
+  const [add] = adds;
+  assert.deepEqual(add.paths, [dest, '']);
+  assert.ok(add.args.includes('--literal-pathspecs'));
+  assert.ok(add.index.startsWith(temp + sep) && add.objects.startsWith(temp + sep));
+  const privateCalls = calls.filter(c => c.index === add.index);
+  assert.equal(privateCalls.length, 4);
+  for (const call of privateCalls) {
+    assert.ok(call.args.includes('index.sparse=false'));
+    assert.equal(call.objects, add.objects);
+  }
+  assert.equal(calls.filter(c => c.args.includes('check-attr')).length, 1);
+  for (const flag of ['--name-status', '--numstat']) {
+    const diffs = privateCalls.filter(c => c.args.includes(flag));
+    assert.equal(diffs.length, 1);
+  }
+  return true;
+});
+
+await t('list-RI11-hook-silence', 'control hook fires and checker leaves marker clear on both paths', () => {
+  isolationFixture(false);
+  isolationFixture(true);
+  return true;
+});
+
+await t('list-RI11-midway-cleanup', 'failure after private write preserves state and clears scratch', () => {
+  const { wrote, injected, error } = isolationFixture(true);
+  if (!wrote || !injected) return 'no private write or injected failure';
+  return error?.isError && error.cause && /numstat|git/i.test(error.message);
+});
+
+// ── WP-R31m v2 Review fixes (F1–F4) ───────────────────────────────────────
+
+// A clean filter that keeps one line. Set in .git/info/attributes and .git/config, it changes no
+// file the checker reads; set in a starting .gitattributes, it is part of the base.
+function filtered({ state = 'unstaged', deletion = false, attributes = 'info', clean = 'head -n 1' } = {}) {
+  const rule = '*.big filter=cut\n';
+  const { dir, base } = repo({ keep: 'k\n', ...(attributes === 'tree' ? { '.gitattributes': rule } : {}) });
+  if (attributes === 'info') write(dir, '.git/info/attributes', rule);
+  git(dir, ['config', 'filter.cut.clean', clean]);
+  write(dir, 'new.big', lines(900));
+  if (deletion) remove(dir, 'keep');
+  stage(dir, state);
+  return { dir, base };
+}
+
+async function filterStates(state, attributes) {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const deletion of [false, true]) {
+    const { dir, base } = filtered({ state, deletion, attributes });
+    const expected = [...(deletion ? [record('keep', 'D', 0, 1)] : []), record('new.big', 'A', 900, 0)];
+    const actual = [...listChanges(dir, base)];
+    if (!isDeepStrictEqual(actual, expected)) failures.push({ deletion, actual });
+    else expectSize(await check(dir, base, ['**']), deletion ? 901 : 900);
+  }
+  return !failures.length || JSON.stringify(failures);
+}
+
+await t('size-F1-filter-untracked', 'an untracked filtered file counts raw lines, with or without a deletion', () => filterStates('unstaged', 'info'));
+await t('size-F1-filter-staged', 'a staged filtered file counts raw lines, with or without a deletion', () => filterStates('staged', 'info'));
+await t('size-F1-filter-committed', 'a committed filtered file counts raw lines, with or without a deletion', () => filterStates('committed', 'tree'));
+
+await t('list-F1-filter-command', 'a configured filter never runs on an untracked file', async () => {
+  const { listChanges } = await mod();
+  const marker = join(home, 'filter-marker');
+  const ran = [];
+  for (const deletion of [false, true]) {
+    rmSync(marker, { force: true });
+    const { dir, base } = filtered({ deletion, clean: `echo ran >> '${marker.replace(/\\/g, '/')}'; head -n 1` });
+    listChanges(dir, base);
+    if (existsSync(marker)) ran.push(deletion);
+  }
+  rmSync(marker, { force: true });
+  return !ran.length || 'filter ran with deletion=' + ran.join(',');
+});
+
+await t('list-F1-filter-recreated', 'a filtered file removed from the index and rewritten counts once', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ '.gitattributes': '*.big filter=cut\n', 'old.big': lines(1) });
+  git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
+  git(dir, ['rm', '-q', '--cached', 'old.big']);
+  write(dir, 'old.big', lines(900));
+  const actual = [...listChanges(dir, base)];
+  return isDeepStrictEqual(actual, [record('old.big', 'M', 899, 0)]) || JSON.stringify(actual);
+});
+
+await t('list-F2-sparse', 'an untracked file outside the sparse cone is counted, with a deletion', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ 'in/keep.txt': 'k\n', 'out/o.txt': 'o\n' });
+  git(dir, ['sparse-checkout', 'set', '--cone', 'in']);
+  write(dir, 'in/new.txt', lines(3));
+  write(dir, 'out/new.txt', lines(10));
+  remove(dir, 'in/keep.txt');
+  const actual = [...listChanges(dir, base)];
+  return isDeepStrictEqual(actual, [record('in/keep.txt', 'D', 0, 1), record('in/new.txt', 'A', 3, 0), record('out/new.txt', 'A', 10, 0)])
+    || JSON.stringify(actual);
+});
+
+await t('list-G2-sparse-index', 'a sparse index preserves both additions and the real index bytes', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const inside of [false, true]) {
+    const { dir, base } = repo({ 'in/keep.txt': 'k\n', 'out/b.txt': 'b\n' });
+    git(dir, ['sparse-checkout', 'set', '--cone', 'in']);
+    git(dir, ['sparse-checkout', 'reapply', '--sparse-index']);
+    assert.equal(git(dir, ['config', 'index.sparse']).trim(), 'true');
+    remove(dir, 'in/keep.txt');
+    write(dir, 'out/n.txt', lines(4));
+    if (inside) write(dir, 'in/new.txt', lines(3));
+    const expected = [record('in/keep.txt', 'D', 0, 1), record('out/n.txt', 'A', 4, 0)];
+    if (inside) expected.splice(1, 0, record('in/new.txt', 'A', 3, 0));
+    const index = join(dir, '.git', 'index');
+    const before = readFileSync(index);
+    try {
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, expected)) failures.push({ inside, actual });
+    } catch (err) {
+      failures.push({ inside, error: err.cause?.message ?? err.message });
+    } finally {
+      assert.deepEqual(readFileSync(index), before);
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+async function nestedRepo(commit, deletion) {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ old: 'old\n' });
+  git(dir, ['init', '-q', 'nested']);
+  write(dir, 'nested/f.txt', 'f\n');
+  if (commit) {
+    git(join(dir, 'nested'), ['add', '-A']);
+    git(join(dir, 'nested'), ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'n']);
+  }
+  if (deletion) remove(dir, 'old');
+  return [...listChanges(dir, base)];
+}
+
+await t('list-F2-nested-no-commit', 'an untracked nested repo with no commit is listed, with a deletion', async () => {
+  const actual = await nestedRepo(false, true);
+  return isDeepStrictEqual(actual, [record('nested/', 'A', 0, 0), record('old', 'D', 0, 1)]) || JSON.stringify(actual);
+});
+
+await t('list-F2-nested-commit', 'an untracked nested repo with a commit is listed the same with or without a deletion', async () => {
+  const plain = await nestedRepo(true, false);
+  const deleted = await nestedRepo(true, true);
+  return (isDeepStrictEqual(plain, [record('nested/', 'A', 0, 0)])
+    && isDeepStrictEqual(deleted, [record('nested/', 'A', 0, 0), record('old', 'D', 0, 1)])) || JSON.stringify({ plain, deleted });
+});
+
+await t('list-F2-refused-name', 'names Git refuses to index are counted from disk, with a deletion', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ old: 'old\n' });
+  write(dir, 'GIT~1/f.txt', lines(4));
+  write(dir, '.git./f.txt', lines(4));
+  write(dir, 'ok.txt', 'ok\n');
+  remove(dir, 'old');
+  const actual = [...listChanges(dir, base)];
+  return isDeepStrictEqual(actual, [
+    record('.git./f.txt', 'A', 4, 0), record('GIT~1/f.txt', 'A', 4, 0), record('ok.txt', 'A', 1, 0), record('old', 'D', 0, 1),
+  ]) || JSON.stringify(actual);
+}, { skipWhen: IS_WIN, skipReason: 'Windows maps these names onto .git' });
+
+await t('list-F3-temp-inside', 'a temp folder inside the worktree falls back and leaves nothing there', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ old: 'old\n', '.gitignore': '.tmp/\n' });
+  const inside = join(dir, '.tmp');
+  mkdirSync(inside);
+  write(dir, 'new', 'n\n');
+  remove(dir, 'old');
+  const saved = ['TMPDIR', 'TEMP', 'TMP'].map(key => [key, process.env[key]]);
+  let actual;
+  try {
+    for (const [key] of saved) process.env[key] = inside;
+    actual = [...listChanges(dir, base)];
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const left = readdirSync(inside);
+  return (isDeepStrictEqual(actual, [record('new', 'A', 1, 0), record('old', 'D', 0, 1)]) && !left.length) || JSON.stringify({ actual, left });
+});
+
+await t('list-F3-control-path', 'a repo path with control characters, quotes and backslashes compares privately', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const name of ['ctl\u0001x', 'nl\nx', 'q"\\x']) {
+    const parent = join(realpathSync(mkdtempSync(join(tmpdir(), 'am-change-path-'))), name);
+    cleanup.push(dirname(parent));
+    mkdirSync(parent);
+    const { dir, base } = repo({ old: 'old\n' }, parent);
+    write(dir, 'new', 'n\n');
+    remove(dir, 'old');
+    try {
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, [record('new', 'A', 1, 0), record('old', 'D', 0, 1)])) failures.push([name, actual]);
+    } catch (err) {
+      failures.push([name, err.message]);
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+}, specialNames);
+
+async function encodingRewrite(pass) {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = repo({ 'f.txt': lines(50) });
+    const driver = pass ? 'filter=pass ' : '';
+    write(dir, '.git/info/attributes', `f.txt ${driver}working-tree-encoding=UTF-16LE\n`);
+    // Git needs an even byte count to interpret the ASCII rewrite as UTF-16LE.
+    write(dir, 'f.txt', lines(1800, 'new').replace('new 1\n', 'new 01\n'));
+    stage(dir, state);
+    const actual = [...listChanges(dir, base)];
+    const findings = await check(dir, base, ['f.txt']);
+    if (!isDeepStrictEqual(actual, [record('f.txt', 'M', 1800, 50)]) ||
+        expectSet(findings, ['too-big']) !== true || findings[0].lines !== 1850) {
+      failures.push({ state, actual, findings });
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+}
+
+await t('list-G1-encoding-filter', 'global pass-through and UTF-16LE still count 1850 raw lines', async () => {
+  const { dir } = repo();
+  process.env.GIT_CONFIG_GLOBAL = join(home, 'pass-config');
+  try {
+    for (const key of ['clean', 'smudge']) git(dir, ['config', '--global', 'filter.pass.' + key, 'cat']);
+    return await encodingRewrite(true);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+  }
+});
+
+await t('size-G5-encoding-only', 'UTF-16LE alone still counts 1850 raw lines', () => encodingRewrite(false));
+
+// ── WP-R31m v2 Q5: count stored blobs against disk bytes ────────────────────
+
+// A Git LFS stand-in. clean stores the content by hash and keeps a three-line pointer; smudge turns
+// the pointer back into the content; print is a hostile smudge that copies a given file. Each run
+// is logged to `ran` in the store.
+const pointerFilter = join(home, 'pointer-filter.mjs');
+writeFileSync(pointerFilter, `import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [mode, store, file] = process.argv.slice(2);
+const input = readFileSync(0);
+appendFileSync(join(store, 'ran'), mode + '\\n');
+if (mode === 'clean') {
+  const oid = createHash('sha256').update(input).digest('hex');
+  writeFileSync(join(store, oid), input);
+  process.stdout.write('version ptr\\noid ' + oid + '\\nsize ' + input.length + '\\n');
+} else if (mode === 'smudge') {
+  const oid = /^oid ([0-9a-f]+)$/m.exec(input.toString())?.[1];
+  process.stdout.write(oid && existsSync(join(store, oid)) ? readFileSync(join(store, oid)) : input);
+} else process.stdout.write(readFileSync(file));
+`);
+const shellQuote = (p) => `"${p.replace(/\\/g, '/')}"`;
+const pointerCommand = (...args) => [process.execPath, pointerFilter, ...args].map(shellQuote).join(' ');
+
+// A repo whose committed file (900 lines) is stored as a pointer. `scope: 'global'` puts the
+// driver in the person's own (global) config, as `git lfs install` does; 'local' puts it in the
+// copy's .git/config. `smudge` replaces the smudge command.
+async function withPointer({ scope = 'global', smudge, inGit = false } = {}, body) {
+  const globalConfig = join(mkdtempSync(join(home, 'pointer-')), 'gitconfig');
+  writeFileSync(globalConfig, '');
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  try {
+    const path = inGit ? 'a.dat' : 'a.big';
+    const { dir } = repo({ '.gitattributes': inGit ? '*.dat filter=ptr\n' : '*.big filter=ptr\n' });
+    const store = inGit ? join(dir, '.git', 'ptr') : dirname(globalConfig);
+    if (inGit) mkdirSync(store);
+    const where = scope === 'global' ? ['--global'] : [];
+    git(dir, ['config', ...where, 'filter.ptr.clean', pointerCommand('clean', store)]);
+    git(dir, ['config', ...where, 'filter.ptr.smudge', smudge?.(dir) ?? pointerCommand('smudge', store)]);
+    write(dir, path, lines(900));
+    commitAll(dir, 'pointer');
+    const pointer = git(dir, ['cat-file', 'blob', 'HEAD:' + path]);
+    assert.match(pointer, /^version ptr\noid [0-9a-f]{64}\nsize 7992\n$/);
+    const base = git(dir, ['rev-parse', 'HEAD']).trim();
+    rmSync(join(store, 'ran'), { force: true });
+    const ran = () => (existsSync(join(store, 'ran')) ? readFileSync(join(store, 'ran'), 'utf8').split('\n').filter(Boolean) : []);
+    return await body({ dir, base, ran, store, oid: pointer.split('\n')[1].slice(4) });
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+}
+
+await t('size-G3-pointer-store', 'S2: replacing a stored object cannot mask a rewrite', async () => {
+  const { listChanges } = await mod();
+  return withPointer({ inGit: true }, async ({ dir, base, store, oid, ran }) => {
+    const rewrite = lines(1800, 'new');
+    write(dir, 'a.dat', rewrite);
+    write(store, oid, rewrite);
+    const actual = [...listChanges(dir, base)];
+    const findings = await check(dir, base, ['a.dat']);
+    return (isDeepStrictEqual(actual, [record('a.dat', 'M', 1800, 3)]) &&
+      expectSet(findings, ['too-big']) === true && findings[0].lines === 1803 && !ran().includes('smudge'))
+      || JSON.stringify({ actual, findings, ran: ran() });
+  });
+});
+
+function movePointer(dir, state, content) {
+  if (state === 'unstaged') {
+    remove(dir, 'a.big');
+    write(dir, 'b.big', content);
+    return;
+  }
+  git(dir, ['mv', 'a.big', 'b.big']);
+  write(dir, 'b.big', content);
+  stage(dir, state);
+}
+
+const edited = lines(900).replace('line 5\n', 'LINE 5\n') + 'extra\n';
+
+async function pointerStates(change, expected, size) {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    await withPointer({}, async ({ dir, base }) => {
+      change(dir, state);
+      const actual = [...listChanges(dir, base)];
+      const findings = await check(dir, base, ['a.big', 'b.big']);
+      if (!isDeepStrictEqual(actual, expected(state)) || expectSet(findings, ['too-big']) !== true ||
+          findings[0].lines !== size) failures.push({ state, actual, findings });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+}
+
+await t('list-Q3-pointer-move', 'a pure pointer move counts 903 lines in every state (Q5)', () =>
+  pointerStates((dir, state) => movePointer(dir, state, lines(900)), state => state === 'unstaged'
+    ? [record('a.big', 'D', 0, 3), record('b.big', 'A', 900, 0)]
+    : [record('b.big', 'R', 900, 3, 'a.big')], 903));
+
+await t('list-Q3-pointer-edited-move', 'an edited pointer move counts 904 lines in every state (Q5)', () =>
+  pointerStates((dir, state) => movePointer(dir, state, edited),
+    () => [record('a.big', 'D', 0, 3), record('b.big', 'A', 901, 0)], 904));
+
+await t('list-Q3-pointer-edit', 'an in-place edit counts the disk file against the stored pointer (Q5)', () =>
+  pointerStates((dir, state) => { write(dir, 'a.big', edited); stage(dir, state); },
+    () => [record('a.big', 'M', 901, 3)], 904));
+
+await t('list-Q3-filter-runs', 'an unstaged pointer move runs neither smudge nor clean (Q5)', async () => {
+  const { listChanges } = await mod();
+  return withPointer({}, ({ dir, base, ran }) => {
+    movePointer(dir, 'unstaged', lines(900));
+    listChanges(dir, base);
+    return !ran().length || JSON.stringify(ran());
+  });
+});
+
+await t('size-Q5-raw-move', 'even identical stored bytes count as a rewrite, with binary content still zero', async () => {
+  const { listChanges } = await mod();
+  for (const state of states) {
+    const { dir, base } = repo({ 'a.big': lines(900), 'bin.big': 'a\0b' });
+    write(dir, '.git/info/attributes', '*.big filter=pass\n');
+    git(dir, ['config', 'filter.pass.clean', 'cat']);
+    write(dir, 'bin.big', 'c\0d');
+    movePointer(dir, state, lines(900));
+    const actual = [...listChanges(dir, base)];
+    assert.deepEqual(actual.find(e => e.path === 'bin.big'), record('bin.big', 'M', 0, 0));
+    expectSize(await check(dir, base, ['*.big']), 1800);
+  }
+  return true;
+});
+
+await t('size-Q3-local-smudge', 'a local smudge cannot supply the base', async () => {
+  const failures = [];
+  for (const change of ['move', 'edit']) {
+    const path = change === 'move' ? 'b.big' : 'a.big';
+    // Hostile: the "base" it prints is the file on disk, so a trusted smudge would count 0 lines.
+    await withPointer({ scope: 'local', smudge: (dir) => pointerCommand('print', dir, join(dir, path)) }, async ({ dir, base }) => {
+      if (change === 'move') movePointer(dir, 'unstaged', lines(900) + lines(900, 'more'));
+      else write(dir, 'a.big', lines(900) + lines(900, 'more'));
+      const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
+      if (!(size?.lines >= 1800)) failures.push({ change, lines: size?.lines });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('size-Q3-F1-filtered-deletion', 'the F1 filter cannot pass 900 lines off as a move of a deleted filtered file', async () => {
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = repo({ 'old.big': lines(1) });
+    write(dir, '.git/info/attributes', '*.big filter=cut\n');
+    git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
+    remove(dir, 'old.big');
+    write(dir, 'new.big', lines(900));
+    stage(dir, state);
+    const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
+    if (!(size?.lines >= 899)) failures.push({ state, lines: size?.lines });
+  }
+  return !failures.length || JSON.stringify(failures);
 });
 
 // ── Clean-up and totals ────────────────────────────────────────────────────

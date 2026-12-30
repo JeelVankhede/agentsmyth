@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `override.CORE-REVIEW-001.fail_lines` (800 by default). Files in `paths.generated_outputs` are
   allowed while building and not counted. A file hidden by an ignore rule added during the package,
   or by `.git/info/exclude`, still counts.
+  - For files with `filter` (including Git LFS) or `working-tree-encoding`, the size check compares
+    the stored blob with the bytes on disk without running a filter to read the base. A move counts
+    as a rewrite, even when the file is unchanged. Other moves count only their edits. Binary files
+    still count zero lines. A deletion counts the stored blob, which may be a short pointer.
 
 ### Changed
 
@@ -56,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Bug-fix release for two defects reported from a repository upgraded to 1.1.0.
 
 ### Fixed
+- **`check-manifest-coverage` judged a review against tasks written after it.** It compared each
+  review with every task of the slug, so on a slug with two versions the v1 review failed on IDs
+  that only the v2 task touches. A review of version N is now checked against the slug's tasks of
+  version N or lower, every `-p<P>` part included.
 - **The upgrade never asked for the council capability tier, so every council phase was refused
   with no open item explaining why.**
   - **Cause:** the upgrade added setup questions a whole group at a time, keyed on the group's first
