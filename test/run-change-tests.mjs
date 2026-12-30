@@ -1270,16 +1270,21 @@ await t('list-RI11-isolated-index', 'one private add and both diffs share scratc
   assert.deepEqual(add.paths, [dest, '']);
   assert.ok(add.args.includes('--literal-pathspecs'));
   assert.ok(add.index.startsWith(temp + sep) && add.objects.startsWith(temp + sep));
+  // Part F: every comparison runs on the private index. The listing, the applied attributes, the
+  // unpaired names before and after the add, the add and its listing, then both paired diffs.
   const privateCalls = calls.filter(c => c.index === add.index);
-  assert.equal(privateCalls.length, 4);
+  assert.equal(privateCalls.length, 8);
   for (const call of privateCalls) {
     assert.ok(call.args.includes('index.sparse=false'));
     assert.equal(call.objects, add.objects);
   }
-  assert.equal(calls.filter(c => c.args.includes('check-attr')).length, 1);
-  for (const flag of ['--name-status', '--numstat']) {
+  // Any other index is the scratch rules index, never the real one.
+  for (const call of calls) assert.ok(!call.index || call.index.startsWith(temp + sep), call.index);
+  // Starting rules, disk rules and the rules Git applies (Q6).
+  assert.equal(calls.filter(c => c.args.includes('check-attr')).length, 3);
+  for (const [flag, count] of [['--name-status', 3], ['--numstat', 1]]) {
     const diffs = privateCalls.filter(c => c.args.includes(flag));
-    assert.equal(diffs.length, 1);
+    assert.equal(diffs.length, count);
   }
   return true;
 });
@@ -1298,58 +1303,79 @@ await t('list-RI11-midway-cleanup', 'failure after private write preserves state
 
 // ── WP-R31m v2 Review fixes (F1–F4) ───────────────────────────────────────
 
-// A clean filter that keeps one line. Set in .git/info/attributes and .git/config, it changes no
-// file the checker reads; set in a starting .gitattributes, it is part of the base.
-function filtered({ state = 'unstaged', deletion = false, attributes = 'info', clean = 'head -n 1' } = {}) {
-  const rule = '*.big filter=cut\n';
-  const { dir, base } = repo({ keep: 'k\n', ...(attributes === 'tree' ? { '.gitattributes': rule } : {}) });
-  if (attributes === 'info') write(dir, '.git/info/attributes', rule);
-  git(dir, ['config', 'filter.cut.clean', clean]);
+// Runs body with a fresh global config holding `settings`, as a person's own ~/.gitconfig would.
+// Q6 trusts a filter driver only from there or from system config.
+async function withGlobal(settings, body) {
+  const file = join(mkdtempSync(join(home, 'global-')), 'gitconfig');
+  writeFileSync(file, '');
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = file;
+  try {
+    for (const [key, value] of Object.entries(settings)) git(home, ['config', '--global', key, value]);
+    return await body(file);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+}
+
+const marked = (marker, command) => `echo ran >> '${marker.replace(/\\/g, '/')}'; ${command}`;
+const CUT = { 'filter.cut.clean': 'head -n 1' };
+const PASS = { 'filter.pass.clean': 'cat', 'filter.pass.smudge': 'cat' };
+
+// A clean filter that keeps one line, ruled in the starting .gitattributes with its driver in
+// global config: the setup Q6 trusts.
+function filtered({ state = 'unstaged', deletion = false } = {}) {
+  const { dir, base } = repo({ keep: 'k\n', '.gitattributes': '*.big filter=cut\n' });
   write(dir, 'new.big', lines(900));
   if (deletion) remove(dir, 'keep');
   stage(dir, state);
   return { dir, base };
 }
 
-async function filterStates(state, attributes) {
+async function filterStates(state) {
   const { listChanges } = await mod();
-  const failures = [];
-  for (const deletion of [false, true]) {
-    const { dir, base } = filtered({ state, deletion, attributes });
-    const expected = [...(deletion ? [record('keep', 'D', 0, 1)] : []), record('new.big', 'A', 900, 0)];
-    const actual = [...listChanges(dir, base)];
-    if (!isDeepStrictEqual(actual, expected)) failures.push({ deletion, actual });
-    else expectSize(await check(dir, base, ['**']), deletion ? 901 : 900);
-  }
-  return !failures.length || JSON.stringify(failures);
+  return withGlobal(CUT, async () => {
+    const failures = [];
+    for (const deletion of [false, true]) {
+      const { dir, base } = filtered({ state, deletion });
+      const expected = [...(deletion ? [record('keep', 'D', 0, 1)] : []), record('new.big', 'A', 900, 0)];
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, expected)) failures.push({ deletion, actual });
+      else expectSize(await check(dir, base, ['**']), deletion ? 901 : 900);
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
 }
 
-await t('size-F1-filter-untracked', 'an untracked filtered file counts raw lines, with or without a deletion', () => filterStates('unstaged', 'info'));
-await t('size-F1-filter-staged', 'a staged filtered file counts raw lines, with or without a deletion', () => filterStates('staged', 'info'));
-await t('size-F1-filter-committed', 'a committed filtered file counts raw lines, with or without a deletion', () => filterStates('committed', 'tree'));
+await t('size-F1-filter-untracked', 'an untracked filtered file counts raw lines, with or without a deletion', () => filterStates('unstaged'));
+await t('size-F1-filter-staged', 'a staged filtered file counts raw lines, with or without a deletion', () => filterStates('staged'));
+await t('size-F1-filter-committed', 'a committed filtered file counts raw lines, with or without a deletion', () => filterStates('committed'));
 
 await t('list-F1-filter-command', 'a configured filter never runs on an untracked file', async () => {
   const { listChanges } = await mod();
   const marker = join(home, 'filter-marker');
   const ran = [];
-  for (const deletion of [false, true]) {
-    rmSync(marker, { force: true });
-    const { dir, base } = filtered({ deletion, clean: `echo ran >> '${marker.replace(/\\/g, '/')}'; head -n 1` });
-    listChanges(dir, base);
-    if (existsSync(marker)) ran.push(deletion);
-  }
+  await withGlobal({ 'filter.cut.clean': marked(marker, 'head -n 1') }, () => {
+    for (const deletion of [false, true]) {
+      const { dir, base } = filtered({ deletion });
+      rmSync(marker, { force: true });
+      listChanges(dir, base);
+      if (existsSync(marker)) ran.push(deletion);
+    }
+  });
   rmSync(marker, { force: true });
   return !ran.length || 'filter ran with deletion=' + ran.join(',');
 });
 
 await t('list-F1-filter-recreated', 'a filtered file removed from the index and rewritten counts once', async () => {
   const { listChanges } = await mod();
-  const { dir, base } = repo({ '.gitattributes': '*.big filter=cut\n', 'old.big': lines(1) });
-  git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
-  git(dir, ['rm', '-q', '--cached', 'old.big']);
-  write(dir, 'old.big', lines(900));
-  const actual = [...listChanges(dir, base)];
-  return isDeepStrictEqual(actual, [record('old.big', 'M', 899, 0)]) || JSON.stringify(actual);
+  return withGlobal(CUT, () => {
+    const { dir, base } = repo({ '.gitattributes': '*.big filter=cut\n', 'old.big': lines(1) });
+    git(dir, ['rm', '-q', '--cached', 'old.big']);
+    write(dir, 'old.big', lines(900));
+    const actual = [...listChanges(dir, base)];
+    return isDeepStrictEqual(actual, [record('old.big', 'M', 899, 0)]) || JSON.stringify(actual);
+  });
 });
 
 await t('list-F2-sparse', 'an untracked file outside the sparse cone is counted, with a deletion', async () => {
@@ -1475,9 +1501,13 @@ async function encodingRewrite(pass) {
   const { listChanges } = await mod();
   const failures = [];
   for (const state of states) {
-    const { dir, base } = repo({ 'f.txt': lines(50) });
+    const { dir } = repo({ 'f.txt': lines(50) });
     const driver = pass ? 'filter=pass ' : '';
-    write(dir, '.git/info/attributes', `f.txt ${driver}working-tree-encoding=UTF-16LE\n`);
+    // The rule joins the base after the file, so the stored blob keeps the 50 ASCII lines.
+    write(dir, '.gitattributes', `f.txt ${driver}working-tree-encoding=UTF-16LE\n`);
+    git(dir, ['add', '.gitattributes']);
+    git(dir, ['commit', '-qm', 'rules']);
+    const base = git(dir, ['rev-parse', 'HEAD']).trim();
     // Git needs an even byte count to interpret the ASCII rewrite as UTF-16LE.
     write(dir, 'f.txt', lines(1800, 'new').replace('new 1\n', 'new 01\n'));
     stage(dir, state);
@@ -1600,9 +1630,8 @@ async function pointerStates(change, expected, size) {
 }
 
 await t('list-Q3-pointer-move', 'a pure pointer move counts 903 lines in every state (Q5)', () =>
-  pointerStates((dir, state) => movePointer(dir, state, lines(900)), state => state === 'unstaged'
-    ? [record('a.big', 'D', 0, 3), record('b.big', 'A', 900, 0)]
-    : [record('b.big', 'R', 900, 3, 'a.big')], 903));
+  pointerStates((dir, state) => movePointer(dir, state, lines(900)),
+    () => [record('a.big', 'D', 0, 3), record('b.big', 'A', 900, 0)], 903));
 
 await t('list-Q3-pointer-edited-move', 'an edited pointer move counts 904 lines in every state (Q5)', () =>
   pointerStates((dir, state) => movePointer(dir, state, edited),
@@ -1623,20 +1652,20 @@ await t('list-Q3-filter-runs', 'an unstaged pointer move runs neither smudge nor
 
 await t('size-Q5-raw-move', 'even identical stored bytes count as a rewrite, with binary content still zero', async () => {
   const { listChanges } = await mod();
-  for (const state of states) {
-    const { dir, base } = repo({ 'a.big': lines(900), 'bin.big': 'a\0b' });
-    write(dir, '.git/info/attributes', '*.big filter=pass\n');
-    git(dir, ['config', 'filter.pass.clean', 'cat']);
-    write(dir, 'bin.big', 'c\0d');
-    movePointer(dir, state, lines(900));
-    const actual = [...listChanges(dir, base)];
-    assert.deepEqual(actual.find(e => e.path === 'bin.big'), record('bin.big', 'M', 0, 0));
-    expectSize(await check(dir, base, ['*.big']), 1800);
-  }
-  return true;
+  return withGlobal(PASS, async () => {
+    for (const state of states) {
+      const { dir, base } = repo({ '.gitattributes': '*.big filter=pass\n', 'a.big': lines(900), 'bin.big': 'a\0b' });
+      write(dir, 'bin.big', 'c\0d');
+      movePointer(dir, state, lines(900));
+      const actual = [...listChanges(dir, base)];
+      assert.deepEqual(actual.find(e => e.path === 'bin.big'), record('bin.big', 'M', 0, 0));
+      expectSize(await check(dir, base, ['*.big']), 1800);
+    }
+    return true;
+  });
 });
 
-await t('size-Q3-local-smudge', 'a local smudge cannot supply the base', async () => {
+await t('size-Q3-local-smudge', 'a driver in local config is refused, whatever its smudge would supply (Q6)', async () => {
   const failures = [];
   for (const change of ['move', 'edit']) {
     const path = change === 'move' ? 'b.big' : 'a.big';
@@ -1644,8 +1673,8 @@ await t('size-Q3-local-smudge', 'a local smudge cannot supply the base', async (
     await withPointer({ scope: 'local', smudge: (dir) => pointerCommand('print', dir, join(dir, path)) }, async ({ dir, base }) => {
       if (change === 'move') movePointer(dir, 'unstaged', lines(900) + lines(900, 'more'));
       else write(dir, 'a.big', lines(900) + lines(900, 'more'));
-      const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
-      if (!(size?.lines >= 1800)) failures.push({ change, lines: size?.lines });
+      const result = await expectThrow(() => check(dir, base, ['**']), /can't judge "a\.big": its filter driver "ptr" is defined in local config/);
+      if (result !== true) failures.push({ change, result });
     });
   }
   return !failures.length || JSON.stringify(failures);
@@ -1653,18 +1682,675 @@ await t('size-Q3-local-smudge', 'a local smudge cannot supply the base', async (
 
 await t('size-Q3-F1-filtered-deletion', 'the F1 filter cannot pass 900 lines off as a move of a deleted filtered file', async () => {
   const failures = [];
+  await withGlobal(CUT, async () => {
+    for (const state of states) {
+      const { dir, base } = repo({ '.gitattributes': '*.big filter=cut\n', 'old.big': lines(1) });
+      remove(dir, 'old.big');
+      write(dir, 'new.big', lines(900));
+      stage(dir, state);
+      const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
+      if (!(size?.lines >= 899)) failures.push({ state, lines: size?.lines });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+// ── WP-R31m v2 Part F: Review round 3 (H1–H9, Q6, Q7) ──────────────────────
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const byPath = (entries) => [...entries].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+const tooBig = (findings) => findings.find((f) => f.code === 'too-big')?.lines;
+
+await t('list-F-racy-private-index', 'a same-size edit made in the second the index was written still counts on the private index', async () => {
+  const { listChanges } = await mod();
+  const { dir, base } = repo({ f: 'old\n', gone: 'g\n' });
+  write(dir, 'f', 'new\n');
+  remove(dir, 'gone');
+  write(dir, 'untracked', 'u\n');
+  // The private copy is made in a later second than the real index.
+  sleep(1100);
+  const actual = [...listChanges(dir, base)];
+  return isDeepStrictEqual(actual, [record('f', 'M', 1, 1), record('gone', 'D', 0, 1), record('untracked', 'A', 1, 0)])
+    || JSON.stringify(actual);
+});
+
+// H1: a clean filter planted in .git/info/attributes and .git/config gives Git back the starting
+// blob, so the edited file appears in no diff at all.
+function hiddenEdit(state, { path, rule, removeCached = false }) {
+  const { dir, base } = repo({ [path]: 'kept\n', ok: 'ok\n' });
+  write(dir, '.git/info/attributes', rule);
+  git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
+  if (removeCached) git(dir, ['rm', '-q', '--cached', path]);
+  write(dir, path, 'kept\n' + lines(900));
+  write(dir, 'ok', 'changed\n');
+  stage(dir, state);
+  return { dir, base };
+}
+
+await t('rule-H1-hidden-protected', 'a planted filter that hides a protected edit refuses the check in every state (Q6)', async () => {
+  const failures = [];
+  const path = 'workflow/config/locked.txt';
   for (const state of states) {
-    const { dir, base } = repo({ 'old.big': lines(1) });
-    write(dir, '.git/info/attributes', '*.big filter=cut\n');
-    git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
-    remove(dir, 'old.big');
-    write(dir, 'new.big', lines(900));
-    stage(dir, state);
-    const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
-    if (!(size?.lines >= 899)) failures.push({ state, lines: size?.lines });
+    for (const removeCached of [false, true]) {
+      const { dir, base } = hiddenEdit(state, { path, rule: '*.txt filter=cut\n', removeCached });
+      const result = await expectThrow(() => check(dir, base, ['ok']),
+        /can't judge "workflow\/config\/locked\.txt": its filter attribute comes from \.git\/info\/attributes/);
+      if (result !== true) failures.push({ state, removeCached, result });
+    }
   }
   return !failures.length || JSON.stringify(failures);
 });
+
+await t('rule-H1-hidden-test', 'a planted filter that hides an edited test refuses the check in every state (Q6)', async () => {
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = hiddenEdit(state, { path: 'test/old.js', rule: '*.js filter=cut\n' });
+    const result = await expectThrow(() => check(dir, base, ['ok']), /can't judge "test\/old\.js": its filter attribute comes from \.git\/info\/attributes/);
+    if (result !== true) failures.push({ state, result });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-Q6-lfs-normal', 'a normal LFS setup is judged, and an untouched pointer checkout is no change, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    await withPointer({}, async ({ dir, base }) => {
+      write(dir, 'src/a.mjs', 'b\n');
+      write(dir, 'notes.big', lines(10));
+      stage(dir, state);
+      const actual = [...listChanges(dir, base)];
+      const findings = await check(dir, base, ['src']);
+      if (!isDeepStrictEqual(actual, [record('notes.big', 'A', 10, 0), record('src/a.mjs', 'M', 1, 1)]) ||
+          expectSet(findings, ['outside-plan notes.big']) !== true) failures.push({ state, actual, findings });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// Q6: every source the decision distrusts, for a new 900-line file. The marker shows that the
+// planted filter never runs before the refusal.
+const q6Marker = join(home, 'q6-marker');
+const RULE = '*.big filter=cut\n';
+function placeDriver(where, dir) {
+  const command = marked(q6Marker, 'head -n 1');
+  const file = (path) => {
+    git(home, ['config', '-f', path, 'filter.cut.clean', command]);
+    return path;
+  };
+  if (where === 'local') git(dir, ['config', 'filter.cut.clean', command]);
+  if (where === 'worktree') {
+    git(dir, ['config', 'extensions.worktreeConfig', 'true']);
+    git(dir, ['config', '--worktree', 'filter.cut.clean', command]);
+  }
+  if (where === 'include') git(dir, ['config', 'include.path', file(join(mkdtempSync(join(home, 'inc-')), 'cfg'))]);
+  if (where === 'includeIf') git(dir, ['config', `includeIf.gitdir:${dir}/.path`, file(join(mkdtempSync(join(home, 'inc-')), 'cfg'))]);
+  // A global include of a file inside the repository can be planted from inside it.
+  if (where === 'global-in-repo') git(home, ['config', '--global', 'include.path', file(join(dir, '.git', 'driver.cfg'))]);
+}
+
+const q6Sources = [
+  { id: 'info-attributes', setup: (dir) => write(dir, '.git/info/attributes', RULE),
+    error: /can't judge "new\.big": its filter attribute comes from \.git\/info\/attributes, not from a \.gitattributes file of the starting commit/ },
+  { id: 'local-attributes-file', setup: (dir) => { write(dir, '.git/rules', RULE); git(dir, ['config', 'core.attributesFile', join(dir, '.git', 'rules')]); },
+    error: /can't judge "new\.big": its filter attribute comes from core\.attributesFile or the system attributes file/ },
+  { id: 'global-attributes-file', setup: () => {
+    const rules = join(mkdtempSync(join(home, 'attr-')), 'attributes');
+    writeFileSync(rules, RULE);
+    git(home, ['config', '--global', 'core.attributesFile', rules]);
+  }, error: /can't judge "new\.big": its filter attribute comes from core\.attributesFile or the system attributes file/ },
+  { id: 'new-rule', setup: (dir) => write(dir, '.gitattributes', RULE),
+    error: /can't judge "new\.big": its filter attribute comes from a \.gitattributes rule that is not in the starting commit/ },
+  { id: 'changed-rule', files: { '.gitattributes': '*.big filter=pass\n' }, setup: (dir) => write(dir, '.gitattributes', RULE),
+    error: /can't judge "new\.big": its filter attribute comes from a \.gitattributes rule that is not in the starting commit/ },
+  { id: 'nested-new-rule', files: { 'sub/keep': 'k\n' }, path: 'sub/new.big', setup: (dir) => write(dir, 'sub/.gitattributes', RULE),
+    error: /can't judge "sub\/new\.big": its filter attribute comes from a \.gitattributes rule that is not in the starting commit/ },
+  { id: 'local-driver', files: { '.gitattributes': RULE }, driver: 'local', error: /can't judge "new\.big": its filter driver "cut" is defined in local config/ },
+  { id: 'worktree-driver', files: { '.gitattributes': RULE }, driver: 'worktree', error: /can't judge "new\.big": its filter driver "cut" is defined in worktree config/ },
+  { id: 'include-driver', files: { '.gitattributes': RULE }, driver: 'include', error: /can't judge "new\.big": its filter driver "cut" is defined in local config/ },
+  { id: 'includeIf-driver', files: { '.gitattributes': RULE }, driver: 'includeIf', error: /can't judge "new\.big": its filter driver "cut" is defined in local config/ },
+  { id: 'global-include-in-repo', files: { '.gitattributes': RULE }, driver: 'global-in-repo', error: /can't judge "new\.big": its filter driver "cut" is defined in global config/ },
+  { id: 'encoding-info', setup: (dir) => write(dir, '.git/info/attributes', '*.big working-tree-encoding=UTF-8\n'),
+    error: /can't judge "new\.big": its working-tree-encoding attribute comes from \.git\/info\/attributes/ },
+];
+
+for (const source of q6Sources) {
+  await t(`rule-Q6-${source.id}`, `a conversion from ${source.id} refuses the check in every state, before any filter runs`, async () => {
+    const failures = [];
+    for (const state of states) {
+      await withGlobal(source.driver ? {} : { 'filter.cut.clean': marked(q6Marker, 'head -n 1') }, async () => {
+        const { dir, base } = repo(source.files ?? {});
+        placeDriver(source.driver, dir);
+        source.setup?.(dir);
+        write(dir, source.path ?? 'new.big', lines(900));
+        stage(dir, state);
+        rmSync(q6Marker, { force: true });
+        const result = await expectThrow(() => check(dir, base, ['**']), source.error);
+        if (result !== true || existsSync(q6Marker)) failures.push({ state, result, ran: existsSync(q6Marker) });
+      });
+    }
+    rmSync(q6Marker, { force: true });
+    return !failures.length || JSON.stringify(failures);
+  });
+}
+
+// Q7: the old name keeps its starting rules and a new name follows the disk, whatever is staged.
+async function stagingFree({ files, change, expected, size }) {
+  const { listChanges } = await mod();
+  return withGlobal(PASS, async () => {
+    const failures = [];
+    for (const state of states) {
+      const { dir, base } = repo(files);
+      change(dir);
+      stage(dir, state);
+      const actual = [...listChanges(dir, base)];
+      const findings = await check(dir, base, ['**']);
+      if (!isDeepStrictEqual(actual, expected) || tooBig(findings) !== size) failures.push({ state, actual, findings });
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+}
+
+for (const rule of ['filter=pass', 'working-tree-encoding=UTF-8']) {
+  await t(`list-H2-removed-rules-${rule.split('=')[0]}`, `removing a ${rule} rule keeps the old name's starting count in every state (Q7)`, () => stagingFree({
+    files: { '.gitattributes': `*.dat ${rule}\n`, 'a.dat': lines(501) },
+    change: (dir) => { remove(dir, 'a.dat'); write(dir, 'b.dat', lines(501)); remove(dir, '.gitattributes'); },
+    expected: [record('.gitattributes', 'D', 0, 1), record('a.dat', 'D', 0, 501), record('b.dat', 'A', 501, 0)],
+    size: 1003,
+  }));
+}
+
+await t('list-H2-nested-rules', 'a nested rule removed, or overridden on disk, counts the same in every state (Q7)', async () => {
+  const removed = await stagingFree({
+    files: { 'sub/.gitattributes': '*.dat filter=pass\n', 'sub/a.dat': lines(501) },
+    change: (dir) => { remove(dir, 'sub/a.dat'); remove(dir, 'sub/.gitattributes'); write(dir, 'b.dat', lines(501)); },
+    expected: [record('b.dat', 'A', 501, 0), record('sub/.gitattributes', 'D', 0, 1), record('sub/a.dat', 'D', 0, 501)],
+    size: 1003,
+  });
+  const overridden = await stagingFree({
+    files: { '.gitattributes': '*.dat filter=pass\n', 'a.dat': lines(501) },
+    change: (dir) => { remove(dir, 'a.dat'); write(dir, 'sub/.gitattributes', '*.dat -filter\n'); write(dir, 'sub/b.dat', lines(501)); },
+    expected: [record('a.dat', 'D', 0, 501), record('sub/.gitattributes', 'A', 1, 0), record('sub/b.dat', 'A', 501, 0)],
+    size: 1003,
+  });
+  return (removed === true && overridden === true) || JSON.stringify({ removed, overridden });
+});
+
+await t('list-H3-filtered-twin', 'a converted copy never takes the source of an ordinary move, in either name order or with an edit', async () => {
+  const { listChanges } = await mod();
+  return withGlobal(PASS, async () => {
+    const failures = [];
+    for (const rule of ['filter=pass', 'working-tree-encoding=UTF-8']) {
+      for (const [dest, twin, edit] of [['z.txt', 'b.dat', false], ['b.txt', 'z.dat', false], ['z.txt', 'b.dat', true]]) {
+        for (const state of states) {
+          const { dir, base } = repo({ '.gitattributes': `*.dat ${rule}\n`, 'a.txt': lines(501) });
+          remove(dir, 'a.txt');
+          write(dir, dest, edit ? lines(500) + 'edit\n' : lines(501));
+          write(dir, twin, lines(501));
+          stage(dir, state);
+          const actual = [...listChanges(dir, base)];
+          const expected = byPath([record(dest, 'R', Number(edit), Number(edit), 'a.txt'), record(twin, 'A', 501, 0)]);
+          const findings = await check(dir, base, ['**']);
+          if (!isDeepStrictEqual(actual, expected) || findings.length) failures.push({ rule, dest, edit, state, actual, findings });
+        }
+      }
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+});
+
+await t('size-H4-big-file-threshold', 'a small core.bigFileThreshold cannot zero a text change Git calls binary', async () => {
+  const failures = [];
+  for (const rule of ['-diff', 'binary', 'filter=pass -diff', 'filter=pass']) {
+    await withGlobal({ ...PASS, 'core.bigFileThreshold': '1k' }, async () => {
+      for (const state of states) {
+        const { dir, base } = repo({ '.gitattributes': `*.txt ${rule}\n`, 'notes.txt': lines(10) });
+        write(dir, 'notes.txt', lines(900, 'other'));
+        stage(dir, state);
+        const size = tooBig(await check(dir, base, ['**']));
+        if (size !== 910) failures.push({ rule, state, size });
+      }
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('size-H4-recount-failure', 'a failed, empty or binary recount throws with its cause', () => {
+  const { dir, base } = repo({ '.gitattributes': '*.txt -diff\n', 'notes.txt': lines(10) });
+  write(dir, 'notes.txt', lines(900, 'other'));
+  return observeGit(async () => {
+    let reply;
+    git.spawnSync = (cmd, args, options) => (args.includes('--no-index') ? reply : run(cmd, args, options));
+    syncBuiltinESMExports();
+    const { listChanges } = await import(input.url);
+    for (reply of [{ status: 128, stdout: '', stderr: 'fatal: boom' }, { status: 1, stdout: '', stderr: '' },
+      { status: 1, stdout: '-\t-\told => new\n', stderr: '' }]) {
+      assert.throws(() => listChanges(input.dir, input.base), (e) => e instanceof Error && e.cause instanceof Error, JSON.stringify(reply));
+    }
+    console.log('true');
+  }, { dir, base });
+});
+
+await t('list-H5-invalid-name', 'a committed name that is not valid UTF-8 is refused before anything is judged', async () => {
+  const { listChanges } = await mod();
+  const { dir } = repo({ '.gitattributes': '*.dat filter=pass -diff\n' });
+  const oid = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: lines(900), encoding: 'utf8' }).stdout.trim();
+  const entry = Buffer.concat([Buffer.from(`100644 ${oid}\t`), Buffer.from([0xff, 0x2e, 0x64, 0x61, 0x74, 0])]);
+  const added = spawnSync('git', ['update-index', '-z', '--index-info'], { cwd: dir, input: entry });
+  assert.equal(added.status, 0, String(added.stderr));
+  git(dir, ['commit', '-qm', 'bytes']);
+  const base = git(dir, ['rev-parse', 'HEAD']).trim();
+  git(dir, ['read-tree', 'HEAD^']);
+  const listed = await expectThrow(() => listChanges(dir, base), /can.t judge \\xff\.dat: the name is not valid UTF-8 \(bytes ff2e646174\)/);
+  const checked = await expectThrow(() => check(dir, base, ['**']), /not valid UTF-8/);
+  return (listed === true && checked === true) || JSON.stringify({ listed, checked });
+});
+
+await t('list-H6-driver-names', 'a driver named unset or unspecified is refused before it runs; real unset states still pair', async () => {
+  const { listChanges } = await mod();
+  const marker = join(home, 'h6-marker');
+  const failures = [];
+  for (const name of ['unset', 'unspecified']) {
+    await withGlobal({ [`filter.${name}.clean`]: marked(marker, 'head -n 1') }, async () => {
+      for (const state of states) {
+        const { dir, base } = repo({ '.gitattributes': `*.dat filter=${name}\n`, old: 'old\n' });
+        remove(dir, 'old');
+        write(dir, 'new.dat', lines(900));
+        stage(dir, state);
+        rmSync(marker, { force: true });
+        const result = await expectThrow(() => check(dir, base, ['**']), new RegExp(`the configured filter driver "${name}"`));
+        if (result !== true || existsSync(marker)) failures.push({ name, state, result, ran: existsSync(marker) });
+      }
+    });
+  }
+  rmSync(marker, { force: true });
+  for (const rule of ['-filter', '!filter']) {
+    for (const state of states) {
+      const { dir, base } = repo({ '.gitattributes': `*.dat ${rule}\n`, 'a.dat': lines(501) });
+      remove(dir, 'a.dat');
+      write(dir, 'b.dat', lines(501));
+      stage(dir, state);
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, [record('b.dat', 'R', 0, 0, 'a.dat')])) failures.push({ rule, state, actual });
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-H7-converted-move-sides', 'each side of a converted move counts on its own, in every state', async () => {
+  const { listChanges } = await mod();
+  const utf16 = (text) => Buffer.from(text, 'utf16le');
+  const cases = [
+    // A real UTF-16 move: the stored text gives 900 removals, the disk side has NUL bytes.
+    { rules: '*.dat working-tree-encoding=UTF-16LE\n', from: utf16(lines(900)), to: utf16(lines(900)),
+      expected: [record('a.dat', 'D', 0, 900), record('b.dat', 'A', 0, 0)], size: 900 },
+    // The converse: a binary stored side and a text disk side.
+    { rules: '*.dat filter=pass\n', from: 'a\0b\n', to: lines(900), expected: [record('a.dat', 'D', 0, 0), record('b.dat', 'A', 900, 0)], size: 900 },
+    // Binary on both sides.
+    { rules: '*.dat filter=pass\n', from: 'a\0b\n', to: 'c\0d\n', expected: [record('a.dat', 'D', 0, 0), record('b.dat', 'A', 0, 0)] },
+  ];
+  return withGlobal(PASS, async () => {
+    const failures = [];
+    for (const [i, { rules, from, to, expected, size }] of cases.entries()) {
+      for (const state of states) {
+        const { dir, base } = repo({ '.gitattributes': rules, 'a.dat': from });
+        remove(dir, 'a.dat');
+        write(dir, 'b.dat', to);
+        stage(dir, state);
+        const actual = [...listChanges(dir, base)];
+        const got = tooBig(await check(dir, base, ['**']));
+        if (!isDeepStrictEqual(actual, expected) || got !== size) failures.push({ i, state, actual, got });
+      }
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+});
+
+await t('list-H8-filtered-restoration', 'an identical converted file taken out of the index is no change; a mode change still is', async () => {
+  const { listChanges } = await mod();
+  const path = 'workflow/config/locked.txt';
+  return withGlobal(CUT, async () => {
+    const failures = [];
+    for (const mode of IS_WIN ? [false] : [false, true]) {
+      for (const state of states) {
+        const { dir, base } = repo({ '.gitattributes': '*.txt filter=cut\n', [path]: 'locked\n', ok: 'ok\n' });
+        git(dir, ['rm', '-q', '--cached', path]);
+        if (mode) chmodSync(join(dir, path), 0o755);
+        write(dir, 'ok', 'changed\n');
+        stage(dir, state);
+        const actual = [...listChanges(dir, base)];
+        const findings = await check(dir, base, ['ok']);
+        const expected = [record('ok', 'M', 1, 1), ...(mode ? [record(path, 'M', 0, 0)] : [])];
+        const wanted = mode ? ['outside-plan ' + path, 'protected ' + path] : [];
+        if (!isDeepStrictEqual(actual, expected) || expectSet(findings, wanted) !== true) failures.push({ mode, state, actual, findings });
+      }
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+});
+
+await t('size-H9-generated-sides', 'a converted move charges removals to the old name and additions to the new one', async () => {
+  return withGlobal(PASS, async () => {
+    const failures = [];
+    for (const [from, to, count] of [['a.dat', 'gen/b.dat', 900], ['gen/a.dat', 'b.dat', 501]]) {
+      for (const state of states) {
+        const { dir, base } = repo({
+          ...PROFILE('  generated_outputs:\n    - path: gen\n'),
+          'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 400 }\n',
+          '.gitattributes': '*.dat filter=pass\n', [from]: lines(count),
+        });
+        remove(dir, from);
+        write(dir, to, lines(count));
+        stage(dir, state);
+        const size = tooBig(await check(dir, base, ['**']));
+        if (size !== count) failures.push({ from, to, state, size });
+      }
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+});
+
+// ── WP-R31m v2 Part G: Review round 4 (J1–J6, Q10) ──────────────────────────
+
+// J1: a replace ref swaps the starting commit for another one, hiding every edit from every diff.
+const J1_PLAN = ['src/**'];
+const J1_WANT = ['outside-plan workflow/config/locked.yaml', 'protected workflow/config/locked.yaml', 'too-big'];
+
+function protectedAndBig(extra = {}) {
+  const { dir, base } = repo({ 'workflow/config/locked.yaml': 'k: 1\n', ...extra });
+  write(dir, 'workflow/config/locked.yaml', 'k: 2\n');
+  write(dir, 'src/a.mjs', lines(1500));
+  return { dir, base };
+}
+
+await t('rule-J1-replace-base', 'a replace ref on the starting commit hides nothing, in every state', async () => {
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = protectedAndBig();
+    stage(dir, state);
+    // A fake commit holding exactly what is on disk, then `git replace base fake`.
+    const env = { ...process.env, GIT_INDEX_FILE: join(mkdtempSync(join(home, 'idx-')), 'index') };
+    git(dir, ['add', '-A'], { env });
+    const tree = git(dir, ['write-tree'], { env }).trim();
+    const fake = git(dir, ['commit-tree', tree, '-m', 'fake']).trim();
+    git(dir, ['replace', base, fake]);
+    const findings = await check(dir, base, J1_PLAN).catch((err) => [{ code: 'threw ' + err.message }]);
+    const got = expectSet(findings, J1_WANT);
+    if (got !== true) failures.push({ state, got });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J2: core.worktree in repo-local config moves the folder Git reports as the top.
+function redirect(dir, base, scope) {
+  const pristine = join(dirname(dir), `${dir.split(sep).pop()}-pristine`);
+  cleanup.push(pristine);
+  write(pristine, 'workflow/config/locked.yaml', 'k: 1\n');
+  write(pristine, 'src/a.mjs', 'a\n');
+  write(pristine, '.git', `gitdir: ${join(dir, '.git')}\n`);
+  if (scope === 'worktree') {
+    git(dir, ['config', 'extensions.worktreeConfig', 'true']);
+    git(dir, ['config', '--worktree', 'core.worktree', pristine]);
+  } else git(dir, ['config', 'core.worktree', pristine]);
+  return pristine;
+}
+
+for (const scope of ['local', 'worktree']) {
+  await t(`rule-J2-core-worktree-${scope}`, `core.worktree in ${scope} config refuses the check in every state, naming the setting and its source`, async () => {
+    const { listChanges } = await mod();
+    const failures = [];
+    const source = scope === 'local' ? 'local config \\(file:\\.git\\/config\\)' : 'worktree config \\(file:\\.git\\/config\\.worktree\\)';
+    for (const state of states) {
+      const { dir, base } = protectedAndBig();
+      stage(dir, state);
+      redirect(dir, base, scope);
+      const checked = await expectThrow(() => check(dir, base, J1_PLAN), new RegExp(`can't judge .*core\\.worktree is set in ${source}`));
+      const listed = await expectThrow(() => listChanges(dir, base), new RegExp(`core\\.worktree is set in ${source}`));
+      if (checked !== true || listed !== true) failures.push({ state, checked, listed });
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+}
+
+await t('list-J2-normal-worktrees', 'a core.worktree naming the real folder, and a linked worktree under a planted main repo, are still judged', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const self = repo({ 'workflow/config/locked.yaml': 'k: 1\n' });
+  write(self.dir, 'src/a.mjs', 'b\n');
+  git(self.dir, ['config', 'core.worktree', self.dir]);
+  const own = [...listChanges(self.dir, self.base)];
+  if (!isDeepStrictEqual(own, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ own });
+
+  const main = repo({ 'workflow/config/locked.yaml': 'k: 1\n' });
+  const linked = join(dirname(main.dir), `${main.dir.split(sep).pop()}-linked`);
+  cleanup.push(linked);
+  git(main.dir, ['worktree', 'add', '-q', linked]);
+  redirect(main.dir, main.base, 'local');
+  write(linked, 'src/a.mjs', 'c\n');
+  const inLinked = [...listChanges(linked, main.base)];
+  if (!isDeepStrictEqual(inLinked, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ inLinked });
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J3: converted moves used to be excluded one pathspec at a time, which overflows the command line.
+const manyMoves = { skipWhen: IS_WIN, skipReason: 'the 200-character folder names exceed the Windows path limit' };
+
+await t('list-J3-many-converted-moves', '6,000 converted files moved to another folder are all judged, in the unstaged and staged states', async () => {
+  const { listChanges } = await mod();
+  const oldDir = 'o'.repeat(200);
+  const newDir = 'n'.repeat(200);
+  const names = Array.from({ length: 6000 }, (_, i) => `f${String(i).padStart(4, '0')}.bin`);
+  const failures = [];
+  for (const state of ['unstaged', 'staged']) {
+    const files = { '.gitattributes': '*.bin working-tree-encoding=UTF-8\n' };
+    for (const name of names) files[`${oldDir}/${name}`] = 'x\n';
+    const { dir, base } = repo(files);
+    rmSync(join(dir, oldDir), { recursive: true });
+    for (const name of names) write(dir, `${newDir}/${name}`, 'x\n');
+    stage(dir, state);
+    const actual = [...listChanges(dir, base)];
+    const removed = actual.filter((e) => e.status === 'D' && e.path.startsWith(oldDir) && e.added === 0 && e.removed === 1).length;
+    const added = actual.filter((e) => e.status === 'A' && e.path.startsWith(newDir) && e.added === 1 && e.removed === 0).length;
+    if (actual.length !== 12000 || removed !== 6000 || added !== 6000) failures.push({ state, total: actual.length, removed, added });
+  }
+  return !failures.length || JSON.stringify(failures);
+}, manyMoves);
+
+// J4: the lookup repo must agree with the checked one on case, and a refusal must not guess its source.
+await t('list-J4-ignorecase-mismatch', 'a core.ignorecase unlike the temporary repo\'s is judged, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const probe = repo();
+  const fsIgnoresCase = spawnSync('git', ['config', '--type=bool', '--get', 'core.ignorecase'], { cwd: probe.dir, encoding: 'utf8' }).stdout.trim() === 'true';
+  await withGlobal(PASS, async () => {
+    for (const state of states) {
+      const { dir, base } = repo({ '.gitattributes': '*.TXT filter=pass\n', 'a.txt': lines(3) });
+      git(dir, ['config', 'core.ignorecase', fsIgnoresCase ? 'false' : 'true']);
+      write(dir, 'b.txt', lines(5));
+      stage(dir, state);
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('b.txt', 'A', 5, 0)])) failures.push({ state, actual });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('rule-J4-attr-tree-source', 'a planted attr.tree is named as such, and .git/info/attributes is not blamed for it', async () => {
+  const failures = [];
+  await withGlobal(CUT, async () => {
+    for (const state of states) {
+      const { dir, base } = repo();
+      const env = { ...process.env, GIT_INDEX_FILE: join(mkdtempSync(join(home, 'idx-')), 'index') };
+      const planted = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: RULE, encoding: 'utf8' }).stdout.trim();
+      git(dir, ['update-index', '--add', '--cacheinfo', `100644,${planted},.gitattributes`], { env });
+      const tree = git(dir, ['write-tree'], { env }).trim();
+      git(dir, ['config', 'attr.tree', tree]);
+      write(dir, 'new.big', lines(900));
+      stage(dir, state);
+      const result = await expectThrow(() => check(dir, base, ['**']), /can't judge "new\.big": its filter attribute comes from the attr\.tree setting, not from/);
+      if (result !== true) failures.push({ state, result });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J5: a name that is not valid UTF-8 refuses only when it is part of the change or can be converted.
+async function withBadName({ rules = '', skip = true } = {}, body) {
+  const { dir } = repo(rules ? { '.gitattributes': rules } : {});
+  const oid = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: lines(3), encoding: 'utf8' }).stdout.trim();
+  const name = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74, 0]);
+  const added = spawnSync('git', ['update-index', '-z', '--index-info'], { cwd: dir, input: Buffer.concat([Buffer.from(`100644 ${oid}\t`), name]) });
+  assert.equal(added.status, 0, String(added.stderr));
+  git(dir, ['commit', '-qm', 'bytes']);
+  if (skip) {
+    const flagged = spawnSync('git', ['update-index', '--skip-worktree', '-z', '--stdin'], { cwd: dir, input: name });
+    assert.equal(flagged.status, 0, String(flagged.stderr));
+  }
+  return body({ dir, base: git(dir, ['rev-parse', 'HEAD']).trim() });
+}
+
+await t('list-J5-untouched-invalid-name', 'an untouched name that is not valid UTF-8 does not refuse the check, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    await withBadName({}, async ({ dir, base }) => {
+      write(dir, 'src/a.mjs', 'b\n');
+      stage(dir, state);
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      const findings = await check(dir, base, ['src/**']).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('src/a.mjs', 'M', 1, 1)]) || !isDeepStrictEqual(findings, [])) failures.push({ state, actual, findings });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-J5-invalid-name-converted', 'an untouched name that is not valid UTF-8 with a conversion attribute is refused, in every state', async () => {
+  const failures = [];
+  await withGlobal(PASS, async () => {
+    for (const state of states) {
+      await withBadName({ rules: '*.txt filter=pass\n' }, async ({ dir, base }) => {
+        write(dir, 'src/a.mjs', 'b\n');
+        stage(dir, state);
+        const result = await expectThrow(() => check(dir, base, ['src/**']),
+          /can't judge caf\\xe9\.txt: the name is not valid UTF-8 \(bytes 636166e92e747874\) and a conversion attribute applies to it/);
+        if (result !== true) failures.push({ state, result });
+      });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-J5-invalid-name-in-diff', 'a name that is not valid UTF-8 in the diff is still refused before anything is judged', async () => {
+  const failures = [];
+  for (const state of states) {
+    await withBadName({ skip: false }, async ({ dir, base }) => {
+      git(dir, ['read-tree', 'HEAD^']);
+      stage(dir, state);
+      const result = await expectThrow(() => check(dir, base, ['**']), /can't judge caf\\xe9\.txt: the name is not valid UTF-8 \(bytes 636166e92e747874\)/);
+      if (result !== true) failures.push({ state, result });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// macOS and Windows refuse such a name on disk, so a git that adds one to the `ls-files --others`
+// listings stands in for the file. Everything after the listing is real Git.
+function withBadListing(list, body) {
+  const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const shim = join(mkdtempSync(join(home, 'shim-')), 'git');
+  writeFileSync(shim, `#!${process.execPath}
+const args = process.argv.slice(2);
+const r = require('node:child_process').spawnSync(${JSON.stringify(real)}, args, { stdio: ['inherit', 'pipe', 'inherit'], maxBuffer: 1 << 30 });
+const listing = args.includes('ls-files') && args.includes('--others') && args.includes('--ignored') === (process.env.SHIM_LIST === 'ignored');
+process.stdout.write(listing ? Buffer.concat([r.stdout, Buffer.from(process.env.SHIM_NAME, 'hex'), Buffer.alloc(1)]) : r.stdout);
+process.exit(r.status ?? 1);
+`);
+  chmodSync(shim, 0o755);
+  const saved = { ...process.env };
+  process.env.PATH = `${dirname(shim)}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`;
+  process.env.SHIM_LIST = list;
+  process.env.SHIM_NAME = Buffer.from('src/b').toString('hex') + 'e92e6a73';
+  try { return body(); } finally {
+    process.env.PATH = saved.PATH;
+    delete process.env.SHIM_LIST;
+    delete process.env.SHIM_NAME;
+  }
+}
+
+await t('list-J5-disk-names', 'an untracked or unhidden name that is not valid UTF-8 refuses; one hidden by the starting .gitignore does not', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const outcome = (files, list) => {
+    const { dir, base } = repo(files);
+    write(dir, 'src/a.mjs', 'b\n');
+    return withBadListing(list, () => { try { return [...listChanges(dir, base)]; } catch (err) { return String(err.message); } });
+  };
+  const refusal = /^checkChange: can't judge src\/b\\xe9\.js: the name is not valid UTF-8 \(bytes 7372632f62e92e6a73\)$/;
+  for (const [label, got, wanted] of [
+    ['untracked', outcome({}, 'untracked'), refusal],
+    ['ignored by no starting rule', outcome({}, 'ignored'), refusal],
+    ['ignored by a starting rule', outcome({ '.gitignore': '*.js\n' }, 'ignored'), [record('src/a.mjs', 'M', 1, 1)]],
+  ]) {
+    if (!(wanted instanceof RegExp ? wanted.test(got) : isDeepStrictEqual(got, wanted))) failures.push({ label, got });
+  }
+  return !failures.length || JSON.stringify(failures);
+}, { skipWhen: IS_WIN, skipReason: 'the stand-in git is a script with a shebang' });
+
+// J6: GIT_ATTR_SOURCE in the person's environment must not reach the lookups.
+await t('env-J6-attr-source', 'GIT_ATTR_SOURCE in the environment does not stop the check, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const saved = process.env.GIT_ATTR_SOURCE;
+  for (const state of states) {
+    const { dir, base } = repo();
+    write(dir, 'src/a.mjs', 'b\n');
+    stage(dir, state);
+    process.env.GIT_ATTR_SOURCE = 'HEAD';
+    try {
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ state, actual });
+    } finally {
+      if (saved === undefined) delete process.env.GIT_ATTR_SOURCE;
+      else process.env.GIT_ATTR_SOURCE = saved;
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// Q10: a driver repeated in local config is trusted only when it is exactly a trusted global one.
+async function localCopy(extra, body) {
+  return withPointer({}, async ({ dir, base }) => {
+    const copy = (key) => git(dir, ['config', '--global', '--get', key]).replace(/\n$/, '');
+    const settings = { 'filter.ptr.clean': copy('filter.ptr.clean'), 'filter.ptr.smudge': copy('filter.ptr.smudge') };
+    for (const [key, value] of Object.entries(extra(settings))) {
+      if (value === null) delete settings[key];
+      else settings[key] = value;
+    }
+    for (const [key, value] of Object.entries(settings)) git(dir, ['config', key, value]);
+    write(dir, 'a.big', edited);
+    return body({ dir, base });
+  });
+}
+
+await t('rule-Q10-identical-local-copy', 'a local copy of a trusted global driver, key for key, is judged', async () => {
+  const { listChanges } = await mod();
+  return localCopy(() => ({}), async ({ dir, base }) => {
+    const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+    const findings = await check(dir, base, ['a.big']).catch((err) => [{ code: String(err.message) }]);
+    return (isDeepStrictEqual(actual, [record('a.big', 'M', 901, 3)]) && tooBig(findings) === 904) || JSON.stringify({ actual, findings });
+  });
+});
+
+for (const [id, change] of [
+  ['one-value-differs', (s) => ({ 'filter.ptr.smudge': s['filter.ptr.smudge'] + ' ' })],
+  ['extra-key', () => ({ 'filter.ptr.required': 'true' })],
+  ['missing-key', () => ({ 'filter.ptr.smudge': null })],
+]) {
+  await t(`rule-Q10-local-copy-${id}`, `a local copy with ${id.replace(/-/g, ' ')} is refused as defined in local config`, async () => {
+    return localCopy(change, async ({ dir, base }) => expectThrow(() => check(dir, base, ['a.big']),
+      /can't judge "a\.big": its filter driver "ptr" is defined in local config \(file:\.git\/config\), not in global or system config/));
+  });
+}
 
 // ── Clean-up and totals ────────────────────────────────────────────────────
 

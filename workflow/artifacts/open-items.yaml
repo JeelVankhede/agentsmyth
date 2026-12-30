@@ -377,3 +377,27 @@ items:
     next_action: "WP-R31m v2 Review Round 2 G4. A deleted filtered file has no disk copy. Under Q5 the size check can only count the stored blob. Deleting two 900-line files stored as three-line pointers counts six removals, below the 800-line limit. Decide whether to flag such deletions separately without running a configured filter. Cover unstaged and committed deletions."
     status: open
     first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-140
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 Review Round 5 K1. The batched read of removed converted blobs shares one 1 GiB buffer across up to 200 objects, so deleting more than 1 GiB of converted files in one batch throws ENOBUFS (fails closed). Split each batch by bytes as well as count; add a red-first check."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-141
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 Review Round 5 K2. An ignored file under a starting .gitignore in a folder whose name is not valid UTF-8 is refused instead of judged (fails closed). Test the suffix on the name's bytes, read the rules file by object ID, and add the case to list-J5-disk-names."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-142
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 Review Round 5 K3. No check covers a converted file replaced by a folder (sub/z.bin becomes sub/z.bin/plain.txt). The code is right at e0802ae; add the j3 case in every state so a return to exclude pathspecs cannot lose the file silently."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-143
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 Review Round 5 residual risk. filterDrivers reads config once; a write to .git/config while a check runs hid an 898-line edit in the reviewer's probe. Pass the trusted drivers' keys with -c on every diff, or re-read config after the diffs."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2

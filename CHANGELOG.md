@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the stored blob with the bytes on disk without running a filter to read the base. A move counts
     as a rewrite, even when the file is unchanged. Other moves count only their edits. Binary files
     still count zero lines. A deletion counts the stored blob, which may be a short pointer.
+  - `checkChange` refuses to judge, and throws naming the file, when any file Git could convert takes
+    its `filter` or `working-tree-encoding` from somewhere other than a `.gitattributes` file of the
+    starting commit, or its filter driver from somewhere other than global or system config (for
+    example `.git/info/attributes`, or a driver in `.git/config`). A normal Git LFS setup is judged,
+    and so is one whose driver is repeated in `.git/config` (as `git lfs install --local` writes)
+    when every key and value is exactly the global or system definition. It also refuses when a
+    `core.worktree` in the repository's own config moves the work tree away from the folder that
+    holds `.git`, so a clean copy of the starting commit can't stand in for the real files.
 
 ### Changed
 
