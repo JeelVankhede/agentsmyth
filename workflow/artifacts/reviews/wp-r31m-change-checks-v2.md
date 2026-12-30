@@ -14,13 +14,95 @@ orchestration:
   phase: review
   status: blocked
   next_phase: test
-  blockers: [G1, G2, G3]
+  blockers: [H1, H2, H3, H4, H5, H6, H7, H8, H9, Q6, Q7]
   user_checkpoint: none
 council:
   mode: single-agent
 ---
 
 # WP-R31m — Change checks before merge, v2 - Review
+
+## Round 3
+
+**Hold.** H1 can hide a protected edit. H2–H9 change the result with staging, lose paths or miscount lines. The original F1–F5 and G1–G3/G5 reproductions are closed. G4 remains a documented P3 under OI-139. The current disposition and totals below supersede the historical ones.
+
+### Findings (round 3)
+
+Line numbers refer to `bin/lib/change.mjs` at `3c1cd0f`. Trials used a fixed base SHA, step `build` and plan `['**']` unless specified. The three states are the same files before staging, after `git add -A` and after committing. All findings below are reproduced. Build owns the fixes and regression tests.
+
+**H1 — P2 — A clean filter can hide a protected file entirely.** `:234–246, 418–420, 453–457` · R1, R2, R3, R5, R7, R8, R17, RI1, RI3.
+
+- `edge.mjs`, `edit`. Commit one line in `workflow/config/locked.txt` and one in `ok`. Set `*.txt filter=cut` in `.git/info/attributes` and `filter.cut.clean` to `head -n 1`. Append 900 lines to the protected file and replace the line in `ok`. Plan only `ok`.
+- Only `M ok +1-1` appears. Findings are `[]` in all three states. With `git rm --cached` on the protected path before the append, the first run catches `outside-plan`, `protected` and `too-big:902`. Staging loses all three. The same cases fail on `e0d2b41`. Git sees the original first line. The path never enters the attribute query or the recount. Repeating with `test/old.js` under `*.js filter=cut` in `remaining.mjs` also lost `test-changed` in every state.
+- Severity check, `scope.mjs`. I initially rated the missing protection P1. Further controls on `5163052` and `3c1cd0f` showed that this requires a lossy conversion back to exactly the base blob. Even the resulting commit had no protected-file delta. Both versions reported protection in all states without a filter, with `cat` and with a different first line under `head -n 1`. This is an existing disk-only gap under a crafted filter, comparable to F1 and G3 in likelihood and reach. P2 still blocks this handoff. The unreported disk bytes can affect checks before commit.
+- Fix the discovery step. Include tracked paths subject to conversion even if the initial diff omits them. Compare against independent evidence of the starting bytes, or fail closed where a change cannot be judged (Q6). Test both cases alongside an untouched pointer checkout. Recounting only listed entries cannot recover a missing name.
+
+**H2 — P2 — Removing an attributes file changes the result at staging.** `:236–249, 312–320` · R1, R8, R16, RI1.
+
+- `matrix.mjs`, `removed`. Commit `*.dat filter=pass` and a 501-line `a.dat` with a pass-through clean. Move the file to `b.dat` and remove `.gitattributes`. Before staging, `check-attr` still reports `pass` for both names from the index. Result is `too-big:1003` including the removed rule. After staging and commit both names report `unspecified`, the move is `R +0-0` and findings are `[]`. `mixed.mjs` repeats this with `working-tree-encoding=UTF-8`. Part D returned `[]` throughout the filter case.
+- Fix by resolving attributes from stable inputs (Q7). Do not let the live index supply missing on-disk rules. Test removed and overridden rules at both ends, including a nested attributes file.
+
+**H3 — P2 — A filtered duplicate takes the source of an ordinary move.** `:236–257, 455–456` · R1, R8, R16, RI2.
+
+- `mixed.mjs`, `twin`. Commit `*.dat filter=pass` and a 501-line `a.txt`. Move it to `z.txt` and write identical bytes to `b.dat`. Unstaged, Git pairs `a.txt → z.txt` at zero and the new file adds 501. Staged and committed, it pairs `a.txt → b.dat` at 1,002 and charges `z.txt` another 501. Findings change from `[]` to `too-big:1503`. Repeated with `working-tree-encoding=UTF-8`.
+- Fix by keeping Q5 sources and destinations outside ordinary similarity matching in every state, including already indexed paths. Count attributed additions and deletions separately. Test both name orders and a genuine edited move. Splitting a pair after it consumed the source is too late.
+
+**H4 — P2 — The scratch recount accepts a second binary marker as zero.** `:292–303, 437–440` · R8, RI1, RI3, RI7.
+
+- `edge.mjs`, `small-threshold`. Replace 10 lines with 900 different lines. With `filter=pass`, `-diff`, `binary` or `filter=pass -diff` the default gives `too-big:910`. Set global `core.bigFileThreshold=1k` in the scratch home. Every state gives `M +0-0` and `[]` on both revisions. The second Git diff emits `-` for each count. The numeric fallback also silently accepts missing output.
+- Fix by overriding the threshold above both buffer sizes after the NUL check. Validate the subprocess result, accept an empty successful diff for equal bytes, require numeric counts for differences and throw with cause on failure. `controls.mjs` still got dashes with `--text` alone. On the same line counts, `git -c core.bigFileThreshold=1k -c core.bigFileThreshold=1g diff --no-index --numstat old new` exited 1 for differences and printed `900 10`.
+
+**H5 — P2 — Invalid UTF-8 changes the path and loses a deletion.** `:285–287, 309–316, 421, 437–440` · R2, R8, R15, RI3, RI7, RI8.
+
+- `edge.mjs`, `bytes`. Commit `*.dat filter=pass -diff`. Use `hash-object -w --stdin` and `update-index -z --index-info` to commit a 900-line blob named hex `ff 2e 64 61 74`, then load the previous tree into the scratch index with `read-tree HEAD^`. The raw name stream is `4400ff2e64617400`. The library reports `D �.dat +0-0` and `[]` on both revisions. Without `-diff` the name is still wrong but Git supplies 900. Direct NUL input to `check-attr` preserved byte `ff` in `matrix.mjs`.
+- The string decoder substitutes U+FFFD before lookup. Reading that different name fails and `readBase` supplies an empty buffer. Preserve raw names through lookup and read blobs by object ID. At minimum reject non-round-tripping names with an explanatory Error before checking the plan or size. Test with the tree fixture even where disk creation fails.
+
+**H6 — P2 — Literal driver names collide with Git's status strings.** `:248–251, 312–320, 455–456` · R1, R8, RI1, RI2, RI3, RI11.
+
+- `matrix.mjs`, `driver-unset` and `driver-unspecified`. Delete a one-line file and add a new 900-line `new.dat`. Set `*.dat filter=unset` or `filter=unspecified` and configure that driver to mark a file and keep only the first line. The result is `A +1`, `D -1` and `[]` across states. The marker fires even while untracked. `filter=set` and `filter=cut` both give `too-big:901` and no untracked marker. `mixed.mjs` showed `too-big:900` without a deletion and a false `R +0-0` when the deleted line matched. Part D also misses the literal names.
+- Actual `-filter` and `!filter` correctly keep ordinary moves at zero. `edge.mjs` shows that even `--all` prints the same `unset` for `-filter` and `filter=unset`. Resolve ambiguous driver assignments from the effective rules or reject an unresolved collision before private indexing. Keep genuine unset and unspecified controls. A blanket switch to treating both strings as active would break A1.
+
+**H7 — P2 — A genuine UTF-16 move loses the stored side.** `:327–334, 453–468` · R1, R8, R16, RI3.
+
+- `matrix.mjs`, `utf16-real` and `mixed.mjs`, `recheck real`. Commit 900 lines encoded as UTF-16LE with `*.dat working-tree-encoding=UTF-16LE`. Move `a.dat` to `b.dat` unchanged. Unstaged, `D -900` plus `A +0` gives `too-big:900`. Staged and committed, `R +0-0` gives `[]`. Part D gave zero throughout. The G1/G5 checks at `test/run-change-tests.mjs:1474–1506` use ASCII under an encoding rule.
+- Fix by counting the two sides of a Q5 rewrite independently, as for separate D and A. A NUL on disk zeros that side only. The text blob still supplies 900 removals. Test the converse and a binary on both sides.
+
+**H8 — P2 — Identical filtered restoration invents a change.** `:459–466` · R1, R2, R5, R17.
+
+- `edge.mjs`, `restore`. Use H1's base, rules and planned edit. Remove the protected file from the index only and leave its one line unchanged. Both revisions report `M +0-0`, `outside-plan` and `protected`. Staging or committing clears both. The `restore-mode` control changed the executable bit and correctly kept the findings throughout.
+- Fix by comparing stored bytes, type and applicable mode before promoting D to M. Drop only an actual restoration. A zero line count alone also describes binary and mode changes.
+
+**H9 — P2 — Generated status of the destination governs both sides of a rewrite.** `:327–334, 546–548` · R1, R4, R8, R16.
+
+- `matrix.mjs`, `generated-true/false`. List `gen` in `paths.generated_outputs` and commit `*.dat filter=pass`. Move 900 lines from `a.dat` into `gen/b.dat`. Unstaged the deletion gives `too-big:900`. Staged and committed the R entry is excluded entirely and returns `[]`. Moving 501 lines out of `gen/a.dat` reverses the error. The ordinary addition passes, then the R entry gives `too-big:1002`. Part D gave zero throughout both fixtures.
+- Fix by testing the old name for removals and the new name for additions on Q5 rewrites. Keep the ordinary A1 edit count. Assert 900 and 501 respectively in every state.
+
+### Questions (round 3)
+
+- **Q6 — H1.** How should a Git-clean converted file whose raw bytes differ from the blob be judged? Options are to require independent starting-content evidence or fail closed when unavailable, or to exempt Git-clean paths and document that filters can hide changes. Recommend the first. `edge.mjs` lost even protection on `locked.txt`. An unchanged expanded pointer can also differ from its blob, so charging every difference as new work can reject an untouched checkout. Keep Q5's ban on a smudge as the source of evidence.
+- **Q7 — H2.** When a rule disappears, should the original source retain its starting attributes or should disk rules alone govern both names? Recommend starting rules for the source plus effective disk rules for newly attributed paths, preserving higher-priority overrides. `matrix.mjs` shows a 1,002-line swing on an unchanged disk. Either policy needs a lookup independent of the staging state.
+
+### Earlier findings at 3c1cd0f
+
+| ID | Disposition | Fresh evidence |
+|---|---|---|
+| F1 | Closed on the reported fixtures | `probe.mjs` A/A2/N and `check.mjs` give 900 or 901, marker silent on untracked files. H1 and H6 cover distinct missed inputs. |
+| F2 | Closed | B/C/E/I and `check.mjs` cover nested repos with and without a commit, sparse paths, refused names and partial clone. The checker returned results. |
+| F3 | Closed | F left no scratch folder. K and S5 paired edited moves at +1 −1 in control-character and quoted folders. |
+| F4 | Closed | D with limit 1 kept +1 −1. All four `f4.mjs` rows returned `[]` on v2. S8 still reaches the fixed bound. |
+| F5 | Closed | Task Changed Files has ID tags. `val.mjs` accepted the versioned fixture and rejected missing R3. Validation checked both reviews. |
+| G1 | Closed | S1 with a global pass-through and UTF-16LE gave +1800 −50 and 1850 in all states. The entry library gave zero in `list-G1-encoding-filter`. |
+| G2 | Closed | `sparse.mjs` matches v1 inside, outside and across the cone with either index. S6 gives 908 both ways. `list-G2-sparse-index` preserved the real bytes. |
+| G3 | Closed | S2 gave +1800 −3 and 1803 with and without store replacement. S4 gave 1830 in every scope. S9 recorded no smudge. |
+| G4 | Open P3, OI-139 | S7 gave two D entries of three lines each and `[]` before staging and after commit. Q5 permits only the stored side on deletion. The workflow owner tracks separate reporting. |
+| G5 | Closed | Encoding alone in S1 gave 1850 throughout. The entry library gave +1 −50 in `size-G5-encoding-only`. |
+
+### Part E inspection
+
+- `controls.mjs` recorded the same four private commands on success and on injected failure. Each carried `-c index.sparse=false` from `:145–151` via the private environment at `:191–197`. They were `add -N -f --sparse --ignore-errors` with literal NUL pathspecs (`:200–201`), `ls-files -z` (`:203`), `diff --name-status` (`:204, 214–216, 210–211`) and `diff --numstat` (`:204, 210–211`). The initial name read, attribute lookup and repository location queries use the regular environment. The scratch recount has no private index. `sparse2.mjs` reproduced duplicate paths and SIGSEGV only in unpinned controls. Pinning the setting restored both additions.
+- `matrix.mjs` paired all nine plain names at zero, including a newline, leading tab, dash, quote, literal star, question mark and brackets. The filtered copies totaled 1,800 in all states. Rules in the committed tree, newly on disk, in `.git/info/attributes` and in `core.attributesFile` worked, including `[attr]m filter=pass`. Info overrode disk, disk overrode the configured file. Old-only, new-only, bare `filter`, empty `filter=` and UTF-8 encoding each triggered a rewrite. See H2, H5 and H6 for exceptions.
+- Unfiltered moves with `-text`, `binary`, `-diff`, `diff=`, `diff=foo`, `eol=`, LF/CRLF and `ident` stayed at zero. `edge.mjs` also restored real CRLF and expanded Id files before moving them. `remaining.mjs` gave 1,002 throughout when a pass-through filter was combined with binary, ident, diff, -text or CRLF rules. UTF-8 encoding still triggered Q5 with either `-filter` or `!filter`. H3 covers competition for an identical source.
+- No reachable Part D trust lookup, `cat-file --filters`, base cache, `pairFilteredMoves` or second pairing pass remains. The surviving `--no-index` at `:299` counts an individual text change. `test/run-change-tests.mjs:1587–1666` keeps Q3 identifiers with Q5 assertions. The local-smudge comment at `:1643` describes the old failure hypothetically. The test checks size, while `:1560–1571, 1615–1622` check the command marker. No stale assertion requires a trusted smudge. The task's earlier Active Phase and Changed Files text still describe Part D. Part E supersedes them.
 
 ## Round 2
 
@@ -131,51 +213,7 @@ The private comparison is used only when there is at least one untracked or reco
 
 - **Q1 — F1 scope.** v1 already counted a filtered file's cleaned content once it was staged or committed (probe N: v1 `[]` in both states). Options: (a) restore v1 parity for untracked candidates only, and record the older staged and committed gap in `open-items.yaml`; (b) also recount every changed path that has a `filter` attribute. That takes one `git check-attr -z --stdin filter` call over the changed paths, then the existing raw `recount` for those paths. It closes the gap in all three states (R1/E6). **Recommendation: (b).** It reuses `recount`, costs one extra Git call, and closes the same "agent config hides work" hole RI10 and v1 Review F2 closed for ignores. It changes counts for repos that use filters (LFS), so it is a product decision.
 
-## Severity Summary
-
-| Severity | Open | Found | IDs | Status |
-|---|---|---|---|---|
-| P0 | 0 | 0 | — | — |
-| P1 | 0 | 0 | — | — |
-| P2 | 3 | 3 | F1, F2, F5 | open; Build fix required |
-| P3 | 2 | 2 | F3, F4 | open |
-
-## Requirement Coverage
-
-| Manifest ID | Evidence | Status | Notes |
-|---|---|---|---|
-| R1 | `list-E6-*`, `list-D5-recreated-path`, `size-D5-replacement`; probes D, H, M | partial | F1: a filtered untracked file is counted differently depending on an unrelated deletion. F2: the private path throws |
-| R2 | `list-kinds`, `list-rename-*`, `list-renames-config`, `rule-D4-move-findings`; probe M (D/F, gitlink to file now listed) | partial | F2: sparse checkout and a nested repo throw |
-| R3 | `match-*` group, `rule-C2-outside-plan` | covered | |
-| R4 | `rule-E4-*`, `size-generated-not-counted`, `rule-D2-*` | covered | |
-| R5 | `rule-protected-*`, `rule-C2-standards`, `rule-D7-protected-newline` | covered | |
-| R6 | `testfile-*`, `rule-test-roots-used`, `match-D7-line-terminators` | covered | |
-| R7 | `rule-C2-test-changed`, `rule-E5-*`, `rule-tests-step-*`, `rule-D2-overlap`; read `change.mjs:463-471` | covered | |
-| R8 | `size-*` group; probe A/N | partial | F1 |
-| R9 | `order-*`, `rule-every-rule`, `size-D5-replacement` | covered | |
-| R10 | `test/run-change-tests.mjs`, `change:test` 99/99; CI matrix lists `windows-latest` (`ci.yml:100`) | partial | Windows result is Ship-owned. F1–F4 add checks |
-| R11 | Task, Regression Evidence: 16 red on `5163052`, all pass at Phase 10 | partial | F5: the task's Changed Files has no ID tags, so `validate` fails. Review did not re-run the red baseline. It reran the green suite |
-| R12 | `static-no-agent-records` | covered | |
-| R13 | `env-D1-local-settings`, `env-D1-local-findings`; read `config.mjs:51-58` | covered | |
-| R14 | `rule-D2-generated-test`, `rule-D2-overlap` | covered | |
-| R15 | `list-D3-numstat-paths`, `list-D3-numstat-stream`; probe M (7 real states) and the orchestrator's 8 states: strict reader never threw | covered | |
-| R16 | `list-D4-unstaged-move`, `rule-D4-move-findings`; probes D, G, H, K | partial | F2 (sparse throws), F4 (person's rename limit) |
-| R17 | `list-D5-recreated-path`, `size-D5-replacement`; probe M7 (rm then symlink now `M +1-3`) | partial | F2 |
-| R18 | `ignore-D6-tab-rule`, `ignore-D6-starting-lines`; read `normalizeRule` `change.mjs:287-297` against Git's trailing-space rule | covered | |
-| R19 | `match-D7-line-terminators`, `rule-D7-protected-newline` | covered | |
-| RI1 | `list-hostile-config`, `list-diff-algorithm`, `list-submodule-config`, `list-D3-numstat-stream`; probe G (9 settings) | partial | F1 (clean filter), F4 (`diff.renameLimit`) |
-| RI2 | `size-untracked-counted`, `size-binary-zero`, `list-D4-unstaged-move` | covered | |
-| RI3 | `size-attribute-hidden*`, `size-binary-zero`; probe J (UTF-16 untracked file agrees) | partial | F1: a clean filter masks text and nothing recounts it |
-| RI4 | `env-hook-variables`, `env-D1-local-settings` | covered | |
-| RI5 | `static-no-dependencies`, `static-no-lib-import` | covered | |
-| RI6 | `config-*`, `verify:test` 87/87, `root-resolution:test` 28/28 | covered | |
-| RI7 | `error-*`, `list-D3-numstat-stream`, `list-RI11-midway-cleanup` | partial | F2, F3: throws where v1 could judge |
-| RI8 | Portable stream and matcher checks; special names skipped on Windows (`run-change-tests.mjs:905`) | partial | Windows run is Ship-owned |
-| RI9 | `ci.yml:100`, `release.yml:71`, CLAUDE.md, mental map, CHANGELOG, per the task | covered | |
-| RI10 | `ignore-*` group, `ignore-D6-*` | partial | Windows `check-ignore` output proven only by CI (unchanged from v1) |
-| RI11 | `list-RI11-*`; probes G, H, K, all with 0 scratch folders left; real index unchanged under 9 settings; object counts unchanged for `clone --shared` | partial | F1: the private diff runs repo-configured filter commands on untracked files. `core.hooksPath=/dev/null` unproven on Windows (Residual Risk) |
-
-## Architecture Notes
+### Architecture Notes (round 1)
 
 - role: Staff Reviewer
 - decision: single-agent Review (Standard class; councils are Complex-only). The object reviewed is the committed diff `5163052..HEAD -- bin test`, read against the v2 brief and plan and both `## Checkpoint Approval` conditions. It is not the Build session's account.
@@ -188,43 +226,96 @@ The private comparison is used only when there is at least one untracked or reco
 - downstream — Test: rerun every suite. Rerun probes A, B, C, D, E, F, K against the fixed code.
 - downstream — Ship: `windows-latest` CI must run `change:test` green. Check that its log shows no `old-style` path warning, or record the warning.
 
+## Severity Summary
+
+| Severity | Open | Found | IDs | Status |
+|---|---|---|---|---|
+| P0 | 0 | 0 | — | None |
+| P1 | 0 | 0 | — | None |
+| P2 | 9 | 15 | F1, F2, F5, G1, G2, G3, H1–H9 | F and G closed at this severity. H1–H9 need fixes. |
+| P3 | 1 | 4 | F3, F4, G4, G5 | G4 open as OI-139. Others closed. |
+
+## Requirement Coverage
+
+`verify-manifest-coverage` found 30 declared IDs. The v2 task's Changed Files table covers 22. R3–R7, R9, R12 and RI5 carry forward from the v1 task's Changed Files under Part D's Q2 version rule. The union equals the review declaration, with no unexplained delta. The Part E scope repeats existing IDs. This is a manifest check only. The coverage and evidence checks account for all 30 rows, 13 covered and 17 partial. Each row cites its test, probe or source.
+
+| Manifest ID | Evidence | Status | Notes |
+|---|---|---|---|
+| R1 | `list-E6-*`, `edge.mjs`, `matrix.mjs`, `mixed.mjs` | partial | H1–H3, H6–H9 show omissions or staging differences. |
+| R2 | `list-kinds`, `list-rename-both-names`, `strict.mjs`, `sparse.mjs` | partial | F2/G2 closed. H1 loses a path, H5 changes one and H8 invents one. |
+| R3 | `match-*`, `rule-C2-outside-plan`, `edge.mjs` | partial | H1 hides an uncovered path before matching. |
+| R4 | `rule-E4-*`, `size-generated-not-counted`, `matrix.mjs` | partial | H9 crosses a generated boundary. |
+| R5 | `rule-protected-*`, `rule-C2-standards`, `edge.mjs` | partial | H1 and H8 give opposite errors on a protected path. |
+| R6 | `testfile-*` and `rule-test-roots-used` | covered | Defaults and replacement roots exercised. |
+| R7 | `rule-C2-test-changed`, `rule-E5-*`, `rule-tests-step-*`, `change.mjs:531–543` | partial | Listed changes pass. `remaining.mjs` reproduced H1 on an old test. |
+| R8 | `size-800-passes`, `size-801-fails`, `size-standards-limit`, `size-rc001-limit`, S1/S2/S7 | partial | G4 and H1–H7/H9 limit size assurance. |
+| R9 | `order-*`, `rule-every-rule`, `size-D5-replacement` | covered | Shape, copy, ordering and aggregate fields retained. |
+| R10 | `test/run-change-tests.mjs`, `npm run change:test`, `controls.mjs` | partial | D1–D7 green. Add regression checks for H1–H9. Ship owns platform runs. |
+| R11 | v1 task Phase 6, v2 Regression Evidence and Parts C–E, `logs/red` | covered | Historical failures by ID retained. Part E red baseline independently repeated. F5 closed. |
+| R12 | `static-no-agent-records` and `change.mjs:114–132, 410–420, 496–503` | covered | No lifecycle input in checker. |
+| R13 | `env-D1-local-settings`, `env-D1-local-findings` | covered | Nested lookup kept local protection and limit under foreign hook variables. |
+| R14 | `rule-D2-generated-test`, `rule-D2-overlap`, `controls.mjs` D2 | covered | Edited generated test retained both protection and not-a-test. Suite covers deletion. |
+| R15 | `list-D3-numstat-paths`, `list-D3-numstat-stream`, `strict.mjs` and `edge.mjs` | partial | Tab and newline records pass. H5 loses a byte before joining. |
+| R16 | `list-D4-unstaged-move`, `rule-D4-move-findings`, `f4.mjs`, `mixed.mjs` | partial | Ordinary cases pass. H2, H3, H7 and H9 break parity. |
+| R17 | `list-D5-recreated-path`, `size-D5-replacement`, `list-F1-filter-recreated` | partial | H1 and H8 extend D5 to hidden edits and identical restorations. |
+| R18 | `ignore-D6-tab-rule`, `ignore-D6-starting-lines` and `controls.mjs` D6 | covered | Extra two-rule fixture exposed secret and retained the original match, 805 total in all states. |
+| R19 | `match-D7-line-terminators` and `rule-D7-protected-newline` | covered | Four terminators and protected descendant exercised. |
+| RI1 | `list-hostile-config`, `list-diff-algorithm`, `list-submodule-config`, D/G/S8 | partial | H1, H2, H4 and H6 expose conversion or configuration dependence. |
+| RI2 | `size-untracked-counted`, `size-binary-zero`, `mixed.mjs` | partial | H3 and H6 break ordinary pairing or whole-file counts. |
+| RI3 | `size-attribute-hidden*`, `size-binary-zero`, S1/S2, `edge.mjs` | partial | H1, H4–H7. Raw inputs are sometimes missing or discarded. |
+| RI4 | `env-hook-variables`, `env-D1-local-settings` and `bin/lib/command.mjs:142–169` | covered | Local Git variables stripped before lookups. |
+| RI5 | `static-no-dependencies`, `static-no-lib-import` | covered | No new dependency or validator import. Local runtime was Node 24. |
+| RI6 | `config-*`, `npm run verify:test`, `npm run root-resolution:test` | covered | Defaults, malformed settings and shared resolver pass. |
+| RI7 | `error-*`, `list-D3-numstat-stream`, `list-RI11-midway-cleanup` | partial | G2 closed. H4 and H5 silently substitute zero. |
+| RI8 | `matrix.mjs` odd names, `edge.mjs` bytes, `list-D3-numstat-stream` | partial | H5. Windows remains with Ship. |
+| RI9 | `.github/workflows/ci.yml:100–119`, `release.yml:71`, `CHANGELOG.md:28–34`, contributor checklist and mental map | covered | Matrix, release command and Q5 documentation retained. |
+| RI10 | `ignore-*`, `controls.mjs` D6, `change.mjs:358–405` | covered | Starting, local and personal exclusions distinguished. |
+| RI11 | `list-RI11-*`, `list-G2-sparse-index`, `safety.mjs`, G/K and `controls.mjs` | partial | Private writes isolated in controls. H6 runs a marker command on a never-tracked file. |
+
+## Architecture Notes
+
+- Staff Reviewer, single-agent for Standard work. Reviewed `git diff e0d2b41..3c1cd0f -- bin src test` and all of `bin/lib/change.mjs` on clean `feat/wp-r31m-v2-fixes` at `3c1cd0f`. Only the library and runner changed in that range. The cumulative `5163052..3c1cd0f` range under those paths has 1,307 additions and 62 removals across 21 files, below the plan's 1,500-line and 25-file warnings.
+- The `bin/**` library review found no exported signature, sync contract, finding schema or dependency change. Keep those interfaces stable. The Q5 change affects counts. Separating raw additions and deletions from ordinary rename matching addresses H3, H7 and H9 without reintroducing a smudge.
+- Quality gates for this Standard change. The unit and real Git checks cover the prior failures, but the H cases are missing from the suite. No configured lint, type or latency gate applies. The added-line scan found no suppression or credential pattern. The marker trial in H6 still requires action. Probe H measured 241 ms locally and S3 measured 164 ms for 1,100 pure pointer moves. These timings are observations only.
+- No configured external source, release operation or generated file in this diff. The build left tracked files unchanged. No waiver. Build should add failing checks for each H case and repeat the controls after fixes. Test must repeat the suites. Ship owns the Node 20 matrix.
+
 ## Verification Reviewed
+
+Round 3 used macOS, Git 2.46.0 and Node v24.11.0. The scratch root was `$TMPDIR/r31m-review3.1ixxkZ11`. Trial scripts and logs are there, with outputs under `logs/`. The round 2 and orchestrator scripts were copied unchanged. The new probes take the absolute path to `bin/lib/change.mjs` in `LIB` and run from the scratch root. The `env` helper takes the scratch root in `D`. All trial repositories were isolated under that root. The suites and CLI verification used a Git snapshot of `3c1cd0f` there with local dependencies and a private npm cache. Build, validation and the review gate ran at the worktree root. An initial scratch build lacked esbuild and the first shell loop expanded script names incorrectly. Copied installed build dependencies and reran the exact scripts. No network install.
 
 | Item | Outcome | Notes |
 |---|---|---|
-| `node bin/cli.mjs check --phase review --slug wp-r31m-change-checks` (Review entry) | exit 0, `check-council-record: ok` | run before any probe, and again after this artifact |
-| `npm run build` | exit 0, `copied  bin/prompts.mjs` | `git status --short` empty afterwards |
-| `npm run validate` (before this artifact) | exit 0, `render-adapters: adapter shims are current` | first run this session |
-| `npm run validate` (after this artifact) | exit 1, `check-manifest-coverage: failed with 8 issue(s)` | F5. An earlier run also failed on empty Notes cells in this table, fixed before this run. `check-evidence-citations` now passes |
-| The 16 validators `validate` runs after `check-manifest-coverage`, each run alone with `AGENTSMYTH_HOME=src/workflow` (after this artifact) | all exit 0 | validate stops at the first failure, so these were run alone. `check-release-readiness: ok`, `check-finding-quality: ok`, `check-open-items: ok` among them |
-| `node bin/cli.mjs check --phase review --slug wp-r31m-change-checks` (after this artifact) | exit 0, `check-council-record: ok` | reads this artifact as single-agent |
-| `npm run violations:test` | exit 0, `attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error` | run from the repo root, this session |
-| `npm run conformance:test` | exit 0, `57/57 conformance checks passed` | run from the repo root, this session |
-| `npm run verify:test` | exit 0, `87/87 verify checks passed` | default npm cache, no offline override needed |
-| `npm run root-resolution:test` | exit 0, `28/28 root-resolution drift checks passed` | shared resolver changed in `config.mjs` (RI6) |
-| `npm run change:test` | exit 0, `99/99 change checks passed` | no checks skipped on macOS |
-| `node bin/cli.mjs verify` | exit 0, `agentsmyth verify: every required check passed.` | dogfood run on this branch |
-| Probe A/N (clean filter) | v2 `[]` vs v1 `too-big:901`, unstaged with a deletion | F1 |
-| Probe A2 (filter marker) | filter ran 8 times with a deletion, 0 without | F1 |
-| Probes B, C, E, I | v2 throws, v1 returns a result | F2 |
-| `git add -N -f --sparse` trial in probe C repo (private index and objects) | exit 0; without `--sparse` exit 1 | F2 fix |
-| Probes F, K | v2 throws on `TMPDIR` in the worktree and on a control character in the repo path | F3 |
-| Probe D, plus `git diff -M -l0` / `-l1000` trial | `diff.renameLimit=1` turns `R +1-1` into `too-big:1003`; `-l0` and `-l1000` restore `R099` | F4 |
-| Probes G, H, J, K, L, M | no throw, no disagreement with the staged state, 0 scratch folders left, real index unchanged | isolation evidence |
-| Task artifact, Regression Evidence and Command Results | read; 16 red on `5163052`, green at Phase 10 | R11 |
-| Code read: `change.mjs:140-210, 280-402, 459-471`, `config.mjs:51-58`, `command.mjs:140-170` | read | `commandEnv` strips `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`, so a caller can't override the `-c` flags |
-| Review-session slip | recorded | A guard-less command ran `git sparse-checkout list` and a read-only `git diff --numstat` in this worktree after a directory variable came back empty. `git status --short` and `git diff --cached --stat` were empty afterwards. Nothing else ran there |
-| Windows CI | not run | Ship-owned |
+| `node bin/cli.mjs check --phase review --slug wp-r31m-change-checks` | Exit 0, `check-council-record: ok` | Entry and post-edit. Version skew warning is informational. |
+| `npm run build` | Exit 0, `copied  bin/prompts.mjs` | Worktree and corrected scratch build. |
+| `npm run validate` | Exit 0, `render-adapters: adapter shims are current` | Entry and final. F5 remains closed. The first post-edit run exited 1, `check-release-readiness: failed with 1 issue(s)`. See version selection below. A later wording check triggered `check-waivers` on a negative statement. Removed the redundant sentence. |
+| `node scope.mjs` with v1 and current libraries | Both exit 0, `scope complete` | H1 controls checked the disk comparison and the committed delta separately. |
+| `npm run violations:test` | Exit 0, `attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error` | `241/241 violations detected`, including jx and jy. |
+| `npm run conformance:test` | Exit 0, `58/58 conformance checks passed` | Includes Q2. |
+| `npm run verify:test` | Exit 0, `87/87 verify checks passed` | Scratch Git snapshot. |
+| `npm run root-resolution:test` | Exit 0, `28/28 root-resolution drift checks passed` | RI6. |
+| `npm run change:test` on `e0d2b41` library with current runner | Exit 1, `10 check(s) failed` | Expected red, 111/121. G1/G2/G3/G5, the isolation observer, four Q3 checks and Q5 raw move failed. |
+| `npm run change:test` on `3c1cd0f` | Exit 0, `121/121 change checks passed` | No local skip. All ten red checks now green. |
+| `node bin/cli.mjs verify` | Exit 0, `agentsmyth verify: every required check passed.` | Both configured commands passed. |
+| Other `npm run <name>:test` scripts | All exit 0 | `tuning-merge` 18/18, `setup-checks` 24/24, `setup-refs` 5/5, `init-prepare-interop` 61/61, `upgrade-path` 178 passed and one platform skip, `path-containment` 21/21, `finding-closure` 53/53, `checkpoint-approval` 13/13, `setup-validator-definitions-root` 3/3, `commit-coverage` 8 passed, `domain-placeholders` 5/5, `agents-md` 33/33, `consumer-sweep` 10 passed. All 18 package suites accounted for. |
+| `node strict.mjs strict`, `node safety.mjs safety` | Both exit 0 | Eight real Git states returned matching findings. Safety gave 902 and unchanged index, objects, status and scratch. |
+| `node check.mjs check`, `node f4.mjs f4`, `node q3.mjs q3` | All exit 0 | F1/F2/F4 as above. Global and repo one-line pointers gave 901 for moves, 904 for edited moves and 1801 for the head filter. |
+| `node probe.mjs <scratch>/probe`, `node attack.mjs <scratch>/attack` | Both exit 0 | A–N and S1–S9 evidence above. G reported nine unchanged real indexes. K kept shared object counts at 10/3. |
+| `node sparse.mjs sparse probe/v1`, `node sparse2.mjs sparse2` | Both exit 0 | All library rows match v1. Raw unpinned add controls failed, including a stale scratch lock after a crash. See G2. |
+| `node val.mjs val` | Exit 0 | Intended negative cases rejected. Untagged v2 tasks with v1 IDs and v3 without a matching task still passed, as recorded in round 2. |
+| `node matrix.mjs`, `node edge.mjs`, `node mixed.mjs`, `node controls.mjs`, `node remaining.mjs` with the reviewed library | All exit 0 | Diagnostic runs, findings H1–H9 above. The first matrix used invalid YAML for the protected edit. Discarded those rows and used `edge.mjs` on a protected text path. Repeated matrix and edge with the Part D library for comparison. |
+| `controls.mjs` and `test/run-change-tests.mjs:1195–1297` | Success and failure paths exercised | Real control hook fired. Checker left it silent. Injected numstat failure carried cause. Index bytes, cached diff, object listing, partial work and moved bytes stayed identical. Private scratch removed. Suite snapshots include object contents. |
+| `git diff --check e0d2b41..3c1cd0f -- bin src test` | Exit 0, no output | Scope and whitespace checked. |
 
 ## Residual Risk
 
-- Windows: `core.hooksPath=/dev/null`, the private path's temp folder and alternate quoting, `check-ignore` output, CRLF counts and special-name skips are all unproven until `windows-latest` CI runs the v2 code.
-- Even after F1's minimum fix, the private diff still *runs* configured clean filters on untracked files while it pairs moves. Git runs the filter during the diff. The count would be right, but the command still runs (LFS writes under `.git/lfs`). Tracked modified files already did this in v1.
-- The private path adds Git work when a deletion exists: 10 Git calls instead of 6 in the task's T8 sample, and 150 ms for 1,200 untracked files in probe H. There is no latency target.
-- Known limits carried from v1: files hidden by starting rules stay invisible; deleting a negation line can hide a file; OI-136 and OI-137 (T9) stay out of scope.
+- Version selection in `src/workflow/validators/check-release-readiness.mjs:147–156,196–216` applies the latest review to older Ship records. With the preliminary H1 severity, it rejected the v1 Ship record for a v2 finding. The final severity rests on the additional H1 controls above. The validator still needs a version boundary if a later review carries an open P0/P1. Workflow owner follow-up outside the reviewed diff. No older artifact, waiver or validator was changed.
+- G4 remains open with the workflow owner as OI-139. Deleting a pointer counts only stored lines. Real Git LFS was not exercised. Pointer drivers exercise the counting rule without establishing LFS-specific behavior.
+- Ship owns fresh Node 20 evidence on Linux, macOS and Windows for R10, RI5, RI8–RI11. This macOS run cannot establish Windows hook behavior, CRLF and path handling there. The separate upgrade-path fixture `H1-eight-governed` skipped on Darwin. Its non-Darwin run belongs to CI and does not block this package by itself.
+- Creating an invalid UTF-8 disk name returned `EPERM` locally. H5 is proved with a real Git tree. Test should exercise disk names on a supporting filesystem. Git can run clean commands while inspecting tracked files. Q5 removed the explicit smudge path.
+- S8 paired 999 edited moves at 999 lines. At 1,001 it gave 11,011 lines in both states. The pinned limit bounds cost but can overcount. Starting ignores, removal of negations, OI-136 and OI-137 remain outside Part E. Q2's historical validator gaps do not establish coverage on their own. The task IDs were compared directly.
 
 ## Recommendation
 
 hold
 
-F1 and F2 need a Build fix pass, with the named checks failing first. F5 needs ID tags in the task so `npm run validate` passes. F3 and F4 should be fixed in the same pass or recorded as open items. Q1 needs a decision before F1's fix is final. Test may not start yet.
+Test may not start. Resolve Q6 and Q7 for Build, fix H1–H9 and rerun the failing fixtures, suites and review gate. G4 remains a separate non-blocking follow-up. No code or task change was made in Review.
