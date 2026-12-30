@@ -45,7 +45,7 @@ function toRegex(pattern) {
       src += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
     }
   }
-  return new RegExp(`^${src}(?:/.*)?$`);
+  return new RegExp(`^${src}(?:/.*)?$`, 's');
 }
 
 export function matchPath(pattern, path) {
@@ -228,13 +228,25 @@ function untrustedIgnored(top, base) {
   if (ignored.length === 0) return [];
   const startingIgnores = new Set(split0(git(top, ['ls-tree', '-r', '-z', '--name-only', base]).stdout).filter((p) => p === '.gitignore' || p.endsWith('/.gitignore')));
   const personal = globalExcludes(top);
-  // The starting version's lines, trailing spaces trimmed as git trims them.
+  // Git removes one final CR, then strips only unescaped ASCII spaces.
+  const normalizeRule = (line) => {
+    const rule = line.replace(/\r$/, '');
+    let end = rule.length;
+    while (rule[end - 1] === ' ') end--;
+    if (end < rule.length) {
+      let start = end;
+      while (rule[start - 1] === '\\') start--;
+      if ((end - start) % 2) end++;
+    }
+    return rule.slice(0, end);
+  };
   const baseLines = new Map();
   const startingRule = (source, pattern) => {
     if (!baseLines.has(source)) {
-      baseLines.set(source, new Set(readBase(top, base, source).toString('utf8').split('\n').map((l) => l.trimEnd())));
+      const text = readBase(top, base, source).toString('utf8').replace(/^\uFEFF/, '');
+      baseLines.set(source, new Set(text.split('\n').map(normalizeRule)));
     }
-    return baseLines.get(source).has(pattern.trimEnd());
+    return baseLines.get(source).has(pattern);
   };
   const trusted = ({ source, pattern }) => (startingIgnores.has(source)
     ? startingRule(source, pattern)
@@ -288,17 +300,21 @@ export function listChanges(dir, base) {
   }
 
   const stats = split0(git(top, [...DIFF, '--numstat', baseSha]).stdout);
+  const invalidStat = (reason) => new Error('checkChange: invalid git numstat', { cause: new Error(reason) });
+  if (stats.pop() !== '') throw invalidStat('missing final NUL');
   for (let i = 0; i < stats.length; i++) {
-    const head = stats[i];
-    if (!head) continue;
-    const [added, removed, path0] = head.split('\t');
-    let path = path0;
-    if (path === '') {
-      i += 2;
-      path = stats[i];
-    }
+    // Only the first two tabs delimit fields. A rename has two more NUL-framed names.
+    const header = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(stats[i]);
+    if (!header) throw invalidStat('malformed header');
+    const [, added, removed, name] = header;
+    if ((added === '-') !== (removed === '-')) throw invalidStat('inconsistent binary markers');
+    const from = name ? undefined : stats[++i];
+    const path = name || stats[++i];
+    if (!path || (!name && !from)) throw invalidStat('incomplete path pair');
     const entry = entries.get(path);
-    if (!entry) continue;
+    if (!entry || entry.added !== undefined || entry.from !== from) {
+      throw invalidStat('unmatched or duplicate path: ' + path);
+    }
     if (added === '-') {
       const oldBuf = entry.status === 'A' ? Buffer.alloc(0) : readBase(top, baseSha, entry.from ?? path);
       const newBuf = entry.status === 'D' ? Buffer.alloc(0) : readDisk(top, path);
@@ -306,7 +322,13 @@ export function listChanges(dir, base) {
     } else {
       entry.added = Number(added);
       entry.removed = Number(removed);
+      if (!Number.isSafeInteger(entry.added) || !Number.isSafeInteger(entry.removed)) {
+        throw invalidStat('invalid line count: ' + path);
+      }
     }
+  }
+  for (const entry of entries.values()) {
+    if (entry.added === undefined) throw invalidStat('missing statistics: ' + entry.path);
   }
 
   const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
@@ -316,7 +338,7 @@ export function listChanges(dir, base) {
     entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });
   }
 
-  const list = [...entries.values()].map((e) => ({ added: 0, removed: 0, ...e }));
+  const list = [...entries.values()];
   list.base = baseSha;
   return list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
@@ -384,11 +406,10 @@ export function checkChange({ dir, base, files, step } = {}) {
       // A builder may add a test, but not change, rename or delete one (E5). Generated files are
       // allowed in this step whether or not the plan names them (E4).
       if (kind !== 'A' && isTest(path)) add('test-changed', path);
-    } else if (!isTest(path)) {
-      // The tests step may only add or change test files, generated files included (brief Q6).
-      add('not-a-test', path);
-    } else if (kind === 'D') {
-      add('test-changed', path, MESSAGES['test-deleted'](path));
+    } else {
+      const test = isTest(path);
+      if (gen || !test) add('not-a-test', path);
+      if (test && kind === 'D') add('test-changed', path, MESSAGES['test-deleted'](path));
     }
   }
 

@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCommand, refusalMessage } from './command.mjs';
+import { commandEnv, parseCommand, refusalMessage } from './command.mjs';
 import { checkSchema } from './schema.mjs';
 import { parseYaml } from './yaml.mjs';
 
@@ -50,7 +50,9 @@ export function resolveRoots(dir) {
 
 function gitTopLevel(dir) {
   try {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dir, env: commandEnv(process.env, {}), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
   } catch {
     return null;
   }

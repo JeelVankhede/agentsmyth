@@ -2,17 +2,18 @@
 // WP-R31m: checkChange says, from git and the files on disk alone, whether a package's change stayed
 // inside its plan, left protected files and old tests alone, and kept to the size limit.
 //
-// Written before the feature (plan Phase 1), so every check below failed first. Each check builds
+// The regression checks run against the previous implementation first. Each check builds
 // its own scratch repo under the OS temp folder. Checks that expect a change to be allowed also make
 // one deliberate change outside the plan, so a checkChange that finds nothing can't pass them.
 //
 // The suite runs with an empty global git config and no system config, so the person's own git
 // settings can't change a result. Checks that need a hostile setting write it into the scratch
 // repo's own config.
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readdirSync, statSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -822,6 +823,427 @@ await t('order-not-a-test-copy', 'not-a-test and nothing-changed use the agreed 
   const okA = isDeepStrictEqual(a, [{ code: 'not-a-test', file: 'src/a.mjs', message: "src/a.mjs isn't a test file; this step may only add or change tests" }]);
   const okB = isDeepStrictEqual(b, [{ code: 'nothing-changed', message: `nothing changed since ${two.base.slice(0, 7)}` }]);
   return (okA && okB) || `${JSON.stringify(a)} | ${JSON.stringify(b)}`;
+});
+
+// ── WP-R31m v2 regressions ────────────────────────────────────────────────
+
+async function localUnderHook(run) {
+  const { dir, base } = repo({
+    ...PROFILE('  protected:\n    - pattern: src/a.mjs\n'),
+    'standards.yml': 'override:\n  CORE-REVIEW-001: { fail_lines: 5 }\n',
+  });
+  write(dir, 'src/a.mjs', lines(10));
+  const foreign = repo().dir;
+  const hook = {
+    GIT_DIR: join(foreign, '.git'),
+    GIT_WORK_TREE: foreign,
+    GIT_INDEX_FILE: join(foreign, '.git', 'index'),
+  };
+  const nested = join(dir, 'src');
+  const clean = await run(nested, base);
+  const saved = Object.entries(hook).map(([key]) => [key, process.env[key]]);
+  try {
+    Object.assign(process.env, hook);
+    const actual = await run(nested, base);
+    for (const [key, value] of Object.entries(hook)) assert.equal(process.env[key], value);
+    assert.deepEqual(actual, clean, JSON.stringify({ clean, actual }));
+    return actual;
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+await t('env-D1-local-settings', 'nested settings survive a foreign hook', async () => {
+  const { readSettings } = await mod();
+  const actual = await localUnderHook(readSettings);
+  return actual.limit === 5 && isDeepStrictEqual(actual.protectedPatterns, ['src/a.mjs']);
+});
+
+function expectSize(findings, count, limit = 800) {
+  const size = findings.find(f => f.code === 'too-big');
+  assert.equal(size?.lines, count);
+  assert.equal(size.limit, limit);
+}
+
+await t('env-D1-local-findings', 'local protection and 11 lines over 5', async () => {
+  const actual = await localUnderHook((dir, base) => check(dir, base, ['src/a.mjs']));
+  expectSize(actual, 11, 5);
+  return expectSet(actual, ['protected src/a.mjs', 'too-big']);
+});
+
+const generatedTest = 'test/generated/case.test.js';
+const generatedProfile = '  generated_outputs:\n    - path: test/generated\n';
+
+await t('rule-D2-generated-test', 'generated tests are refused under both detectors', async () => {
+  const results = [];
+  for (const roots of ['', '  test_roots: [test]\n']) {
+    const { dir, base } = repo(PROFILE(generatedProfile + roots));
+    write(dir, generatedTest, 'generated\n');
+    assert.equal(expectSet(await check(dir, base, ['test'], 'tests'), ['nothing-changed']), true);
+    write(dir, 'test/real.test.js', 'real\n');
+    assert.deepEqual(await check(dir, base, ['test/real.test.js']), []);
+    results.push(brief(await check(dir, base, ['test'], 'tests')));
+  }
+  return isDeepStrictEqual(results, Array(2).fill(['not-a-test ' + generatedTest])) || JSON.stringify(results);
+});
+
+await t('rule-D2-overlap', 'protected generated test deletion keeps all three findings', async () => {
+  const { dir, base } = repo({
+    ...PROFILE(generatedProfile + '  protected:\n    - pattern: test/generated\n'),
+    [generatedTest]: 'old\n',
+  });
+  remove(dir, generatedTest);
+  const findings = await check(dir, base, ['test'], 'tests');
+  assert.equal(findings.find(f => f.code === 'test-changed')?.message,
+    generatedTest + ' is an existing test; this step may add or change tests but not rename or delete them');
+  return expectSet(findings, ['protected ' + generatedTest, 'test-changed ' + generatedTest, 'not-a-test ' + generatedTest]);
+});
+
+const specialNames = { skipWhen: IS_WIN, skipReason: 'Windows rejects control characters in filenames' };
+const states = ['unstaged', 'staged', 'committed'];
+
+function stage(dir, state, force = false) {
+  if (force && state !== 'unstaged') git(dir, ['add', '-f', 'old']);
+  if (state === 'staged') git(dir, ['add', '-A']);
+  if (state === 'committed') commitAll(dir);
+}
+
+function record(path, status, added, removed, from) {
+  return { path, status, added, removed, ...(from ? { from } : {}) };
+}
+
+await t('list-D3-numstat-paths', 'full paths and counts across all states', async () => {
+  const { listChanges } = await mod();
+  const results = [];
+  for (const state of states) {
+    const { dir, base } = repo();
+    const path = 'src/a\tb.js';
+    write(dir, path, lines(901));
+    stage(dir, state);
+    results.push([listChanges(dir, base)[0], brief(await check(dir, base, [path]))]);
+  }
+  const old = 'old\tname';
+  const dest = 'new\n\tname';
+  const { dir, base } = repo({ [old]: lines(50), 'src/a': 'old\n' });
+  remove(dir, old);
+  write(dir, dest, lines(49) + 'edit\n');
+  write(dir, '\tfirst', lines(47));
+  write(dir, 'src/a', 'new\n');
+  write(dir, 'src/a\tb', lines(901));
+  write(dir, 'src/binary', Buffer.from([0, 1]));
+  write(dir, 'src/next', 'one\n');
+  commitAll(dir);
+  const actual = [...listChanges(dir, base)];
+  const expected = [
+    record('\tfirst', 'A', 47, 0), record(dest, 'R', 1, 1, old),
+    record('src/a', 'M', 1, 1), record('src/a\tb', 'A', 901, 0),
+    record('src/binary', 'A', 0, 0), record('src/next', 'A', 1, 0),
+  ];
+  const wanted = states.map(() => [record('src/a\tb.js', 'A', 901, 0), ['too-big']]);
+  return (isDeepStrictEqual(results, wanted) && isDeepStrictEqual(actual, expected)) || JSON.stringify({ results, actual });
+}, specialNames);
+
+// Substitute only the selected Git responses in a fresh process, before importing the library.
+function observeGit(observer, input) {
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import {createRequire,syncBuiltinESMExports} from "node:module";' +
+    'import assert from "node:assert/strict";' +
+    'const git = createRequire(import.meta.url)("node:child_process");' +
+    'const fs = createRequire(import.meta.url)("node:fs");' +
+    'const path = createRequire(import.meta.url)("node:path");' +
+    'const run = git.spawnSync;' +
+    'const input = JSON.parse(fs.readFileSync(0,"utf8"));' +
+    'await (' + observer + ')();',
+  ], { input: JSON.stringify({ ...input, url: pathToFileURL(CHANGE).href }), encoding: 'utf8' });
+  if (child.status !== 0) throw new Error(child.stderr?.split('\n').find(line => line.includes('AssertionError')) || child.stderr || child.error);
+  return JSON.parse(child.stdout);
+}
+
+await t('list-D3-numstat-stream', 'portable NUL framing and invalid statistics', () => {
+  const { dir, base } = repo();
+  const result = observeGit(async () => {
+    const name = 'src/a\tb\nc.js';
+    let stats = '901\t0\t' + name + '\0';
+    git.spawnSync = (cmd, args, options) => {
+      if (args.includes('--name-status')) return { status: 0, stdout: Buffer.from('A\0' + name + '\0') };
+      if (args.includes('--numstat')) return { status: 0, stdout: Buffer.from(stats) };
+      return run(cmd, args, options);
+    };
+    syncBuiltinESMExports();
+    const { listChanges } = await import(input.url);
+    const read = () => listChanges(input.dir, input.base);
+    const actual = read()[0];
+    assert.equal(actual.path, name);
+    assert.equal(actual.added, 901, 'portable path got ' + actual.added + ' additions');
+    assert.equal(actual.removed, 0);
+    for (stats of ['1\t0\t\0old\0', '1\t0\tunknown\0', 'x\t0\t' + name + '\0', '']) {
+      assert.throws(read, e => e instanceof Error && e.cause instanceof Error);
+    }
+    console.log('true');
+  }, { dir, base });
+  return result;
+});
+
+await t('ignore-D6-tab-rule', 'a changed tab rule exposes 801 lines', async () => {
+  const { dir, base } = repo({ '.gitignore': 'secret\t\n' });
+  write(dir, '.gitignore', 'secret\n');
+  write(dir, 'secret', lines(801));
+  const findings = await check(dir, base, ['.gitignore']);
+  const result = expectSet(findings, ['outside-plan secret', 'too-big']);
+  if (result !== true) return result;
+  expectSize(findings, 803);
+  return true;
+});
+
+await t('ignore-D6-starting-lines', 'Git whitespace and starting source survive a commit', async () => {
+  const { listChanges } = await mod();
+  const suffixes = ['\t', '\v', '\f', '\xa0', '\u2028', '\u2029', '\r\r', '\r  '];
+  const near = suffixes.map((_, i) => 'near' + i);
+  const rules = '\ufeffbom\r\nplain   \r\nspace\\    \npaired\\\\  \n' +
+    suffixes.map((s, i) => 'keep' + i + s + '\n').join('');
+  const { dir, base } = repo({ '.gitignore': rules + near.map((n, i) => n + suffixes[i] + '\n').join('') + 'end\r' });
+  write(dir, '.gitignore', rules + near.join('\n') + '\nend\r');
+  for (const file of ['bom', 'plain', 'end', ...near]) write(dir, file, 'x\n');
+  if (!IS_WIN) {
+    write(dir, 'space ', 'x\n');
+    write(dir, 'paired\\', 'x\n');
+    for (const [i, suffix] of suffixes.entries()) write(dir, 'keep' + i + suffix.replace(/\r$/, '').replace(/ +$/, ''), 'x\n');
+  }
+  const paths = () => listChanges(dir, base).map(c => c.path);
+  const before = paths();
+  commitAll(dir);
+  const after = paths();
+  const expected = ['.gitignore', ...near];
+  return (isDeepStrictEqual(before, expected) && isDeepStrictEqual(after, expected)) || JSON.stringify({ before, after });
+});
+
+await t('match-D7-line-terminators', 'wildcards and configured roots cover all four terminators', async () => {
+  const { matchPath, isTestFile } = await mod();
+  assert.ok(matchPath('**/f', 'f'));
+  assert.ok(matchPath('a**b', 'ab'));
+  assert.ok(matchPath('a[1].js', 'a[1].js'));
+  assert.ok(!matchPath('a[1].js', 'a1.js'));
+  assert.ok(!matchPath('a*b', 'a/b'));
+  assert.ok(!matchPath('a?b', 'a/b'));
+  const misses = [];
+  for (const ch of ['\n', '\r', '\u2028', '\u2029']) {
+    for (const [pattern, path] of [['dir', 'dir/a' + ch + 'b'], ['**/f', ch + '/f'], ['a**b', 'a' + ch + 'b']]) {
+      if (!matchPath(pattern, path) || !isTestFile(path, [pattern])) misses.push([pattern, path]);
+    }
+    assert.ok(matchPath('a*b', 'a' + ch + 'b'));
+    assert.ok(matchPath('a?b', 'a' + ch + 'b'));
+  }
+  return !misses.length || JSON.stringify(misses);
+});
+
+await t('rule-D7-protected-newline', 'both steps protect an explicitly planned newline path', async () => {
+  const path = 'workflow/config/one\nfile.yml';
+  const { dir, base } = repo({ [path]: 'old\n' });
+  write(dir, path, 'new\n');
+  const results = [];
+  for (const step of ['build', 'tests']) results.push(brief(await check(dir, base, [path], step)));
+  return isDeepStrictEqual(results, [['protected ' + path], ['not-a-test ' + path, 'protected ' + path]]) || JSON.stringify(results);
+}, specialNames);
+
+function move(state, edit = false, duplicate = false, renames = 'false') {
+  const { dir, base } = repo({ old: lines(501), ...(duplicate ? { twin: lines(501) } : {}) });
+  git(dir, ['config', 'diff.renames', renames]);
+  remove(dir, 'old');
+  if (duplicate) remove(dir, 'twin');
+  write(dir, 'new', edit === 'rewrite' ? lines(501, 'other') : edit ? lines(500) + 'edit\n' : lines(501));
+  stage(dir, state);
+  return { dir, base };
+}
+
+await t('list-D4-unstaged-move', 'Git pairs pure and edited moves but keeps rewrites separate', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    for (const edit of [false, true, 'rewrite']) {
+      const { dir, base } = move(state, edit);
+      const changes = listChanges(dir, base);
+      const expected = edit === 'rewrite'
+        ? [record('new', 'A', 501, 0), record('old', 'D', 0, 501)]
+        : [record('new', 'R', Number(edit), Number(edit), 'old')];
+      if (!isDeepStrictEqual([...changes], expected)) failures.push([state, changes, changes.reduce((sum, c) => sum + c.added + c.removed, 0)]);
+      if (edit === 'rewrite') expectSize(await check(dir, base, ['**']), 1002);
+    }
+    const { dir, base } = move(state, false, true);
+    const [pair, deletion] = listChanges(dir, base);
+    if (pair.status !== 'R' || !['old', 'twin'].includes(pair.from)) {
+      failures.push([state, pair, deletion]);
+      continue;
+    }
+    assert.deepEqual(pair, record('new', 'R', 0, 0, pair.from), JSON.stringify(pair));
+    assert.deepEqual(deletion, record(pair.from === 'old' ? 'twin' : 'old', 'D', 0, 501), JSON.stringify(deletion));
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('rule-D4-move-findings', 'both names are judged under each rename setting', async () => {
+  const failures = [];
+  for (const state of states) {
+    for (const setting of ['true', 'false', 'copies']) {
+      const { dir, base } = move(state, false, false, setting);
+      for (const name of ['old', 'new']) {
+        const actual = brief(await check(dir, base, [name]));
+        if (!isDeepStrictEqual(actual, ['outside-plan ' + (name === 'old' ? 'new' : 'old')])) failures.push([state, setting, actual]);
+      }
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+function recreate(state, before, after, ignored = false) {
+  const { dir, base } = repo({ old: before });
+  git(dir, ['rm', '-q', 'old']);
+  if (ignored) write(dir, '.git/info/exclude', 'old\n');
+  write(dir, 'old', after);
+  if (state === 'committed' && before === after) {
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '--allow-empty', '-qm', 'restored']);
+  } else {
+    stage(dir, state, ignored);
+  }
+  return { dir, base };
+}
+
+await t('list-D5-recreated-path', 'replacement, restoration and extension count once', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    for (const [before, after, expected, ignored] of [
+      ['old\n', lines(801), [record('old', 'M', 801, 1)]],
+      [lines(501), lines(501), []],
+      [lines(501), lines(801), [record('old', 'M', 300, 0)]],
+      [lines(501), lines(801), [record('old', 'M', 300, 0)], true],
+    ]) {
+      const { dir, base } = recreate(state, before, after, ignored);
+      const changes = listChanges(dir, base);
+      if (!isDeepStrictEqual([...changes], expected)) failures.push([state, ignored, changes]);
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('size-D5-replacement', 'replacement costs 802 against 800', async () => {
+  const results = [];
+  for (const state of states) {
+    const { dir, base } = recreate(state, 'old\n', lines(801));
+    const findings = await check(dir, base, ['old']);
+    results.push(findings);
+    if (findings.length) expectSize(findings, 802);
+  }
+  return results.every(f => expectSet(f, ['too-big']) === true) || JSON.stringify(results);
+});
+
+// Observe real Git calls in a child so the runner's own imports stay untouched.
+function isolationFixture(fail) {
+  const main = repo({ old: 'old\n', partial: 'base\n', staged: 'base\n', '.gitignore': 'excluded\n' });
+  const dir = join(main.dir, '..', 'linked-' + main.dir.split(sep).at(-1));
+  cleanup.push(dir);
+  git(main.dir, ['worktree', 'add', '-q', '--detach', dir, main.base]);
+  git(dir, ['config', 'core.splitIndex', 'true']);
+  git(dir, ['config', 'diff.renames', 'false']);
+  git(dir, ['config', 'diff.algorithm', 'histogram']);
+  git(dir, ['config', 'core.hooksPath', join(main.dir, 'hooks')]);
+  const marker = join(main.dir, 'marker');
+  const hook = 'hooks/post-index-change';
+  write(main.dir, hook, '#!/bin/sh\necho fired >> "' + marker + '"\n');
+  chmodSync(join(main.dir, hook), 0o755);
+  write(dir, 'partial', 'staged\n');
+  write(dir, 'staged', 'staged\n');
+  git(dir, ['add', 'partial', 'staged']);
+  assert.match(readFileSync(marker, 'utf8'), /fired/);
+  remove(main.dir, 'marker');
+  write(dir, 'partial', 'disk\n');
+  remove(dir, 'old');
+  const dest = IS_WIN ? '[new]' : ':new[\n\t]';
+  write(dir, dest, 'unrelated\n');
+  write(dir, 'excluded', 'ignored\n');
+  const temp = mkdtempSync(join(home, 'scratch-'));
+  const locate = key => git(dir, ['rev-parse', '--path-format=absolute', '--git-path', key]).trim();
+  const index = locate('index');
+  const objects = locate('objects');
+  const snapshot = () => {
+    const tree = root => readdirSync(root, { recursive: true }).sort().map(name => {
+      const file = join(root, name);
+      const stat = statSync(file);
+      return [name, stat.mode, stat.isFile() ? readFileSync(file) : null];
+    });
+    return {
+      worktree: tree(dir), objects: tree(objects), index: readFileSync(index),
+      config: readFileSync(locate('config')), cached: git(dir, ['diff', '--cached', '--raw', '-z']),
+      marker: existsSync(marker),
+    };
+  };
+  const before = snapshot();
+  const result = observeGit(async () => {
+    const calls = [];
+    let wrote = false;
+    let injected = false;
+    Object.assign(process.env, { TMPDIR: input.temp, TEMP: input.temp, TMP: input.temp });
+    git.spawnSync = (cmd, args, options) => {
+      const { GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects } = options.env;
+      calls.push({ args, index, objects, paths: String(options.input ?? '').split('\0') });
+      if (input.fail && wrote && args.includes('--numstat')) {
+        injected = true;
+        return { status: 128, stderr: Buffer.from('injected numstat failure') };
+      }
+      const result = run(cmd, args, options);
+      if (args.includes('add') && index && result.status === 0) wrote = true;
+      return result;
+    };
+    syncBuiltinESMExports();
+    const { listChanges } = await import(input.url);
+    let changes, error;
+    try {
+      changes = listChanges(input.dir, input.base);
+    } catch (err) {
+      error = { message: err.message, cause: !!err.cause, isError: err instanceof Error };
+    }
+    assert.deepEqual(fs.readdirSync(input.temp), []);
+    console.log(JSON.stringify({ calls, changes, error, wrote, injected }));
+  }, { dir, base: main.base, temp, fail });
+  assert.deepEqual(snapshot(), before);
+  assert.equal(existsSync(marker), false);
+  return { ...result, temp, dest };
+}
+
+await t('list-RI11-isolated-index', 'one private add and both diffs share scratch storage', () => {
+  const { calls, changes, wrote, temp, dest } = isolationFixture(false);
+  assert.deepEqual(changes, [
+    record(dest, 'A', 1, 0), record('old', 'D', 0, 1), record('partial', 'M', 1, 1), record('staged', 'M', 1, 1),
+  ]);
+  if (!wrote) return 'no private add';
+  const adds = calls.filter(c => c.args.includes('add'));
+  assert.equal(adds.length, 1);
+  const [add] = adds;
+  assert.deepEqual(add.paths, [dest, '']);
+  assert.ok(add.args.includes('--literal-pathspecs'));
+  assert.ok(add.index.startsWith(temp + sep) && add.objects.startsWith(temp + sep));
+  for (const flag of ['--name-status', '--numstat']) {
+    const diffs = calls.filter(c => c.args.includes(flag));
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].index, add.index);
+    assert.equal(diffs[0].objects, add.objects);
+  }
+  return true;
+});
+
+await t('list-RI11-hook-silence', 'control hook fires and checker leaves marker clear on both paths', () => {
+  isolationFixture(false);
+  isolationFixture(true);
+  return true;
+});
+
+await t('list-RI11-midway-cleanup', 'failure after private write preserves state and clears scratch', () => {
+  const { wrote, injected, error } = isolationFixture(true);
+  if (!wrote || !injected) return 'no private write or injected failure';
+  return error?.isError && error.cause && /numstat|git/i.test(error.message);
 });
 
 // ── Clean-up and totals ────────────────────────────────────────────────────
