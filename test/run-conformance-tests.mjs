@@ -102,6 +102,17 @@ const mid = run(V('check-manifest-coverage'), ['--dir', 'test/fixtures/conforman
 check('mid-false-positive', 'compound-token and incidental prose mentions are not treated as manifest ID claims',
   mid.status === 0);
 
+// WP-R31m v2 Q2 — a review of version N is judged only against the slug's tasks of version N or
+// lower (every -p<P> part included). A review cannot be judged against a task written after it.
+// multi: review v1 sees task v1 only; review v2 sees v1 plus both v2 parts. single: reviews v1 and
+// v2 over one v1 task, the shape that already passed.
+const mcv = run(V('check-manifest-coverage'), ['--dir', 'test/fixtures/conformance/manifest-coverage-versioned']);
+check('coverage-versioned', 'a review is checked only against tasks of its own version or lower',
+  mcv.status === 0 &&
+  /reviews\/multi-v1\.md against 1 task artifact\(s\)/.test(mcv.out) &&
+  /reviews\/multi-v2\.md against 3 task artifact\(s\)/.test(mcv.out) &&
+  /reviews\/single-v2\.md against 1 task artifact\(s\)/.test(mcv.out));
+
 // Manifest-ID parser hardening — check-phase-map.mjs must parse a `**Manifest IDs:**` line
 // carrying a parenthetical annotation (e.g. "RI2 (partial)", "RI1 (infra supporting R2, R3, R4,
 // R7 verification)"), crediting only the intended ID without orphaning it or spuriously

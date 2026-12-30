@@ -280,27 +280,91 @@ function recount(top, oldBuf, newBuf) {
 
 const split0 = (buf) => buf.toString('utf8').split('\0');
 
-// Paths whose `filter` attribute names a driver. Git counts what the filter stores, so these are
-// counted again from the bytes on disk (Review F1, Q1).
-function filteredPaths(top, paths) {
-  const found = new Set();
+// Paths whose `filter` attribute names a driver, mapped to that driver. Git counts what the filter
+// stores, so these are counted again from the bytes on disk (Review F1, Q1).
+function filteredPaths(top, paths, found = new Map()) {
   if (!paths.length) return found;
   const out = split0(git(top, ['check-attr', '-z', '--stdin', 'filter'], { input: paths.join('\0') + '\0' }).stdout);
   for (let i = 0; i + 2 < out.length; i += 3) {
-    if (!['unspecified', 'unset', 'set'].includes(out[i + 2])) found.add(out[i]);
+    if (!['unspecified', 'unset', 'set'].includes(out[i + 2])) found.set(out[i], out[i + 2]);
   }
   return found;
+}
+
+// The base side of a filtered path. A pointer filter such as Git LFS stores a pointer, so the real
+// base is what checkout writes: the stored bytes through the driver's smudge. That runs a configured
+// command, and a smudge can print anything, so it is trusted only when every smudge and process
+// setting of the driver is the person's own (global or system config), as with ignore rules (Q8).
+// Otherwise the base stays the stored bytes, so a driver the copy itself configured hides no line (Q3).
+function baseReader(top, base, filtered) {
+  const trust = new Map();
+  const read = new Map();
+  const trusted = (driver) => {
+    if (!trust.has(driver)) {
+      const scopes = ['smudge', 'process'].flatMap((key) => git(top, ['config', '--show-scope', '--get-all', `filter.${driver}.${key}`], { allowFail: true })
+        .stdout.toString('utf8').split('\n').filter(Boolean).map((line) => line.split('\t')[0]));
+      trust.set(driver, scopes.length > 0 && scopes.every((scope) => scope === 'global' || scope === 'system'));
+    }
+    return trust.get(driver);
+  };
+  return (path) => {
+    if (!read.has(path)) {
+      const driver = filtered.get(path);
+      const smudged = driver && trusted(driver) ? git(top, ['cat-file', '--filters', `${base}:${path}`], { allowFail: true }) : null;
+      read.set(path, smudged?.status === 0 ? smudged.stdout : readBase(top, base, path));
+    }
+    return read.get(path);
+  };
+}
+
+// Moves of filtered files, paired again on real content: each deleted filtered file's base side
+// against each added filtered file on disk, in a scratch folder where no attribute applies. Git
+// pairs these on what the filter stores, so it misses an edited move, and it never sees an unstaged
+// one, since those files stay out of the private batch (Q3). Returns the paths it paired.
+function pairFilteredMoves(top, entries, filtered, baseOf) {
+  const gone = [...entries.values()].filter((e) => e.status === 'D' && filtered.has(e.path));
+  const added = [...entries.values()].filter((e) => e.status === 'A' && filtered.has(e.path) && isFile(top, e.path));
+  const paired = new Set();
+  if (!gone.length || !added.length) return paired;
+  const tmp = mkdtempSync(join(scratchParent(top), 'agentsmyth-change-'));
+  try {
+    mkdirSync(join(tmp, 'old'));
+    mkdirSync(join(tmp, 'new'));
+    // Distinct names, so only rename detection can pair two files.
+    gone.forEach((e, i) => writeFileSync(join(tmp, 'old', `d${i}`), baseOf(e.path)));
+    added.forEach((e, i) => writeFileSync(join(tmp, 'new', `a${i}`), readDisk(top, e.path)));
+    writeFileSync(join(tmp, 'attributes'), '');
+    const r = git(tmp, ['-c', `core.attributesFile=${join(tmp, 'attributes')}`, ...DIFF, '--no-index', '--numstat', 'old', 'new'],
+      { env: { ...gitEnv(), GIT_ATTR_NOSYSTEM: '1' }, allowFail: true });
+    if (r.status !== 0 && r.status !== 1) throw new Error(`checkChange: git diff failed: ${String(r.stderr).trim()}`);
+    const out = split0(r.stdout);
+    // Every entry is a pair. An unpaired file has /dev/null on its other side, which names no index.
+    const index = (name, folder) => Number(new RegExp(`^${folder}(\\d+)$`).exec(name.replace(/\\/g, '/'))?.[1]);
+    for (let i = 0; i < out.length; i++) {
+      const header = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(out[i]);
+      if (!header || header[3]) continue;
+      const from = gone[index(out[++i], 'old/d')];
+      const to = added[index(out[++i], 'new/a')];
+      if (!from || !to) continue;
+      entries.delete(from.path);
+      Object.assign(to, { status: 'R', from: from.path, added: Number(header[1]) || 0, removed: Number(header[2]) || 0 });
+      paired.add(to.path);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  return paired;
 }
 
 const isFile = (top, path) => {
   try { return lstatSync(join(top, path)).isFile(); } catch { return false; }
 };
 
-// Lines from the bytes on disk, against the stored base for a changed or moved file.
-function rawCount(top, base, entry) {
+// Lines from the bytes on disk, against the base side for a changed or moved file.
+function rawCount(top, baseOf, entry) {
   const buf = readDisk(top, entry.path);
   if (entry.status === 'A') return { added: hasNul(buf) ? 0 : countLines(buf), removed: 0 };
-  return recount(top, readBase(top, base, entry.from ?? entry.path), buf);
+  return recount(top, baseOf(entry.from ?? entry.path), buf);
 }
 
 function globalExcludes(top) {
@@ -437,22 +501,25 @@ export function listChanges(dir, base) {
     if (entry.added === undefined) throw invalidStat('missing statistics: ' + entry.path);
   }
 
+  const baseOf = baseReader(top, baseSha, filtered);
   for (const path of streams.remaining) {
     const entry = entries.get(path);
     // A file left out of the batch can still replace a deleted path (D5).
-    if (entry?.status === 'D' && isFile(top, path)) Object.assign(entry, { status: 'M' }, rawCount(top, baseSha, { path, status: 'M' }));
+    if (entry?.status === 'D' && isFile(top, path)) Object.assign(entry, { status: 'M' }, rawCount(top, baseOf, { path, status: 'M' }));
     if (entry) continue;
     const buf = readDisk(top, path);
     entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });
   }
 
-  // Every changed file on disk that a filter stores, in each state (Review F1, Q1).
-  const onDisk = [...entries.values()].filter((e) => e.status !== 'D' && isFile(top, e.path));
+  // Every changed path that a filter stores, in each state (Review F1, Q1, Q3). Deletions and the
+  // old names of moves too, since their base side may need the driver.
   const seen = new Set(candidates);
-  const unchecked = onDisk.map((e) => e.path).filter((p) => !seen.has(p));
-  const alsoFiltered = filteredPaths(top, unchecked);
-  for (const entry of onDisk) {
-    if (filtered.has(entry.path) || alsoFiltered.has(entry.path)) Object.assign(entry, rawCount(top, baseSha, entry));
+  const unchecked = [...entries.values()].flatMap((e) => [e.path, ...(e.from === undefined ? [] : [e.from])]).filter((p) => !seen.has(p));
+  filteredPaths(top, [...new Set(unchecked)], filtered);
+  const paired = pairFilteredMoves(top, entries, filtered, baseOf);
+  for (const entry of entries.values()) {
+    if (entry.status === 'D' || paired.has(entry.path) || !isFile(top, entry.path)) continue;
+    if (filtered.has(entry.path)) Object.assign(entry, rawCount(top, baseOf, entry));
   }
 
   const list = [...entries.values()];

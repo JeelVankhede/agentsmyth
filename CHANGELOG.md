@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allowed while building and not counted. A file hidden by an ignore rule added during the package,
   or by `.git/info/exclude`, still counts.
   - Text files stored through a filter (for example Git LFS) now count at their real line count.
+  - A filtered file's base is read through the filter's smudge when every smudge and process
+    setting of that driver is in the person's global or system config, as `git lfs install` writes
+    them. An unchanged move of a Git LFS file then counts 0 lines, and an edit or edited move counts
+    its edited lines. A driver set in the repository's own config is not trusted, so its files count
+    against the stored bytes.
 
 ### Changed
 
@@ -57,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Bug-fix release for two defects reported from a repository upgraded to 1.1.0.
 
 ### Fixed
+- **`check-manifest-coverage` judged a review against tasks written after it.** It compared each
+  review with every task of the slug, so on a slug with two versions the v1 review failed on IDs
+  that only the v2 task touches. A review of version N is now checked against the slug's tasks of
+  version N or lower, every `-p<P>` part included.
 - **The upgrade never asked for the council capability tier, so every council phase was refused
   with no open item explaining why.**
   - **Cause:** the upgrade added setup questions a whole group at a time, keyed on the group's first

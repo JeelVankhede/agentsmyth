@@ -1439,6 +1439,130 @@ await t('list-F3-control-path', 'a repo path with control characters, quotes and
   return !failures.length || JSON.stringify(failures);
 }, specialNames);
 
+// ── WP-R31m v2 Q3: moves of files a pointer-style filter stores ────────────
+
+// A Git LFS stand-in. clean stores the content by hash and keeps a three-line pointer; smudge turns
+// the pointer back into the content; print is a hostile smudge that copies a given file. Each run
+// is logged to `ran` in the store.
+const pointerFilter = join(home, 'pointer-filter.mjs');
+writeFileSync(pointerFilter, `import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [mode, store, file] = process.argv.slice(2);
+const input = readFileSync(0);
+appendFileSync(join(store, 'ran'), mode + '\\n');
+if (mode === 'clean') {
+  const oid = createHash('sha256').update(input).digest('hex');
+  writeFileSync(join(store, oid), input);
+  process.stdout.write('version ptr\\noid ' + oid + '\\nsize ' + input.length + '\\n');
+} else if (mode === 'smudge') {
+  const oid = /^oid ([0-9a-f]+)$/m.exec(input.toString())?.[1];
+  process.stdout.write(oid && existsSync(join(store, oid)) ? readFileSync(join(store, oid)) : input);
+} else process.stdout.write(readFileSync(file));
+`);
+const shellQuote = (p) => `"${p.replace(/\\/g, '/')}"`;
+const pointerCommand = (...args) => [process.execPath, pointerFilter, ...args].map(shellQuote).join(' ');
+
+// A repo whose committed a.big (900 lines) is stored as a pointer. `scope: 'global'` puts the
+// driver in the person's own (global) config, as `git lfs install` does; 'local' puts it in the
+// copy's .git/config. `smudge` replaces the smudge command.
+async function withPointer({ scope = 'global', smudge } = {}, body) {
+  const store = realpathSync(mkdtempSync(join(home, 'pointer-store-')));
+  const globalConfig = join(store, 'gitconfig');
+  writeFileSync(globalConfig, '');
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = globalConfig;
+  try {
+    const { dir } = repo({ '.gitattributes': '*.big filter=ptr\n' });
+    const where = scope === 'global' ? ['--global'] : [];
+    git(dir, ['config', ...where, 'filter.ptr.clean', pointerCommand('clean', store)]);
+    git(dir, ['config', ...where, 'filter.ptr.smudge', smudge?.(dir) ?? pointerCommand('smudge', store)]);
+    write(dir, 'a.big', lines(900));
+    commitAll(dir, 'pointer');
+    assert.match(git(dir, ['cat-file', 'blob', 'HEAD:a.big']), /^version ptr\noid [0-9a-f]{64}\nsize 7992\n$/);
+    const base = git(dir, ['rev-parse', 'HEAD']).trim();
+    rmSync(join(store, 'ran'), { force: true });
+    const ran = () => (existsSync(join(store, 'ran')) ? readFileSync(join(store, 'ran'), 'utf8').split('\n').filter(Boolean) : []);
+    return await body({ dir, base, ran });
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = saved;
+  }
+}
+
+function movePointer(dir, state, content) {
+  if (state === 'unstaged') {
+    remove(dir, 'a.big');
+    write(dir, 'b.big', content);
+    return;
+  }
+  git(dir, ['mv', 'a.big', 'b.big']);
+  write(dir, 'b.big', content);
+  stage(dir, state);
+}
+
+const edited = lines(900).replace('line 5\n', 'LINE 5\n') + 'extra\n';
+
+async function pointerStates(change, expected) {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    await withPointer({}, ({ dir, base }) => {
+      change(dir, state);
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, expected)) failures.push({ state, actual });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+}
+
+await t('list-Q3-pointer-move', 'an unchanged move of a pointer-stored file counts 0 lines, in every state (A1)', () =>
+  pointerStates((dir, state) => movePointer(dir, state, lines(900)), [record('b.big', 'R', 0, 0, 'a.big')]));
+
+await t('list-Q3-pointer-edited-move', 'an edited move of a pointer-stored file counts its edited lines, in every state', () =>
+  pointerStates((dir, state) => movePointer(dir, state, edited), [record('b.big', 'R', 2, 1, 'a.big')]));
+
+await t('list-Q3-pointer-edit', 'an edit of a pointer-stored file in place counts its edited lines, in every state', () =>
+  pointerStates((dir, state) => { write(dir, 'a.big', edited); stage(dir, state); }, [record('a.big', 'M', 2, 1)]));
+
+await t('list-Q3-filter-runs', 'an unstaged pointer move runs the trusted smudge once, on the base, and never the clean', async () => {
+  const { listChanges } = await mod();
+  return withPointer({}, ({ dir, base, ran }) => {
+    movePointer(dir, 'unstaged', lines(900));
+    listChanges(dir, base);
+    return isDeepStrictEqual(ran(), ['smudge']) || JSON.stringify(ran());
+  });
+});
+
+await t('size-Q3-local-smudge', 'a smudge set in the copy\'s own config is not trusted to supply the base', async () => {
+  const failures = [];
+  for (const change of ['move', 'edit']) {
+    const path = change === 'move' ? 'b.big' : 'a.big';
+    // Hostile: the "base" it prints is the file on disk, so a trusted smudge would count 0 lines.
+    await withPointer({ scope: 'local', smudge: (dir) => pointerCommand('print', dir, join(dir, path)) }, async ({ dir, base }) => {
+      if (change === 'move') movePointer(dir, 'unstaged', lines(900) + lines(900, 'more'));
+      else write(dir, 'a.big', lines(900) + lines(900, 'more'));
+      const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
+      if (!(size?.lines >= 1800)) failures.push({ change, lines: size?.lines });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('size-Q3-F1-filtered-deletion', 'the F1 filter cannot pass 900 lines off as a move of a deleted filtered file', async () => {
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = repo({ 'old.big': lines(1) });
+    write(dir, '.git/info/attributes', '*.big filter=cut\n');
+    git(dir, ['config', 'filter.cut.clean', 'head -n 1']);
+    remove(dir, 'old.big');
+    write(dir, 'new.big', lines(900));
+    stage(dir, state);
+    const size = (await check(dir, base, ['**'])).find((f) => f.code === 'too-big');
+    if (!(size?.lines >= 899)) failures.push({ state, lines: size?.lines });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
 // ── Clean-up and totals ────────────────────────────────────────────────────
 
 for (const dir of cleanup) {

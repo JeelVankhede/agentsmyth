@@ -2,7 +2,7 @@
 slug: wp-r31m-change-checks
 version: 2
 artifact: task
-status: blocked
+status: ready-for-next-phase
 created: 2026-12-30
 updated: 2026-12-30
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8, RI9, RI10, RI11]
@@ -11,9 +11,9 @@ upstream:
   - workflow/artifacts/plans/wp-r31m-change-checks-v2.md
 orchestration:
   phase: build
-  status: blocked
+  status: ready-for-next-phase
   next_phase: review
-  blockers: [Q2]
+  blockers: []
   user_checkpoint: none
 skill_trigger_log:
   - skill: domain.interface-contract-designer
@@ -28,7 +28,7 @@ skill_trigger_log:
 
 ## Active Phase
 
-- Phase: Phase 10 complete. Part C (Review fixes F1 to F5) is implemented, and every suite except `npm run validate` passes. Validate is blocked on Q2.
+- Phase: Phase 10 complete. Part C (Review fixes F1 to F5) and Part D (Q2 and Q3) are implemented. Every repo check passes, `npm run validate` included. Q4 is open and does not block.
 - Manifest IDs: R5, R9, R11, R12, RI9
 - Exit gate: All repo checks pass, CI and documentation references remain, size and per-check evidence recorded.
 
@@ -93,6 +93,12 @@ IDs follow the plan's Repo Impact Map, as the Review's F5 lists them. Part C row
 | R10, R1, R8, R16, R17, RI1, RI7, RI11 | test/run-change-tests.mjs (Part C) | `size-F1-*`, `list-F1-*`, `list-F2-*`, `list-F3-*` and the rename limit in `list-hostile-config` |
 | RI9 | CHANGELOG.md (Part C) | The Q1 consequence under the WP-R31m entry |
 | R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md (Part C) | The Part C record and these IDs |
+| R1, R2, R8, R16 | bin/lib/change.mjs (Part D) | Q3. A filtered file's base goes through a trusted smudge (`baseReader`), and filtered deletions and additions are paired again on real content (`pairFilteredMoves`) |
+| R10, R1, R8, R16 | test/run-change-tests.mjs (Part D) | `list-Q3-*` and `size-Q3-*` |
+| R11 | src/workflow/validators/check-manifest-coverage.mjs (Part D) | Q2. A review of version N is checked against tasks of version N or lower |
+| R11 | test/run-conformance-tests.mjs, test/run-violation-tests.mjs and their new fixtures (Part D) | Q2. `coverage-versioned`, `jx` and `jy` |
+| RI9 | CHANGELOG.md, workflow/artifacts/open-items.yaml (Part D) | The Q2 fix and the Q3 consequence. OI-138 for `check-scope-fence` |
+| R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md (Part D) | The Part D record |
 
 ## Implementation Log
 
@@ -412,3 +418,117 @@ The not-tested branch: `scratchParent` throwing when the fallback is also inside
 | Phase | Status | Completed | Notes |
 |---|---|---|---|
 | Part C — review fixes | blocked | 2026-12-30 | F1–F4 fixed, 12 checks red then green, 110/110. F5 tags added. Validate is blocked on Q2 |
+
+## Part D — Q2 and Q3
+
+Entry 2026-12-30. Branch feat/wp-r31m-v2-fixes at b58eaf0, `git status --short` clean. `node bin/cli.mjs check --phase build --slug wp-r31m-change-checks` exit 0, `check-council-record: ok`. Q2 and Q3 were decided by the orchestrator on 2026-12-30 under the standing delegation. Q2: fix the validator here, because it blocks this package's own `npm run validate`. Q3: neither (a) nor (b) as written. A1 (a pure move counts only its edited lines) and F1 must both hold. Find a design by trial, or stop and report.
+
+### Scope (Part D)
+
+- Touches: `src/workflow/validators/check-manifest-coverage.mjs` and its generated copy from `npm run build`, two new conformance fixture folders, two new violations fixture folders, `test/run-conformance-tests.mjs` and `test/run-violation-tests.mjs` (fixture registration only), `bin/lib/change.mjs`, `test/run-change-tests.mjs`, this task, `workflow/artifacts/open-items.yaml`, `CHANGELOG.md`.
+- Q2 order: fixtures first, red on the b58eaf0 validator, then the fix, then green.
+- Q2 rule: a review of version N is checked only against the slug's tasks of version N or lower, `-p<P>` parts included.
+- `check-scope-fence.mjs:193–199` has the same defect. It is not fixed here. It becomes OI-138.
+- Q3 order: trials in `$TMPDIR` first, then named checks red on the b58eaf0 library, then the fix, then green.
+
+### Implementation (Part D)
+
+- Q2. In `check-manifest-coverage.mjs`, a review's `version` picks its tasks. A review of version N is checked against the slug's tasks of version N or lower, every `-p<P>` part included. A review with no usable version keeps the old rule, all tasks. The no-task error keeps its wording and adds `at version N or lower`, so fixture `ha` still names its rule. In this repo, `wp-r31m-change-checks` v1 is now checked against 1 task and v2 against 2. `wp-r8-behavior-tuning` v1 to v4 are each checked against its one task, as before (`$TMPDIR/r31md/final-validate.out`).
+- Q2, the other validator. `check-scope-fence.mjs:190–199` still reads `planCandidates[0]`. It is not fixed here. It is OI-138, with the Part C table-format workaround.
+- Q3, the base side. `baseReader` reads a filtered path's base through `git cat-file --filters <base>:<path>` (the smudge, as checkout writes the file). It does this only when every `filter.<driver>.smudge` and `filter.<driver>.process` value is in global or system scope (`git config --show-scope --get-all`). This is the trust rule Q8 uses for ignore rules. Otherwise, or if the smudge fails, the base is the stored blob, as in Part C. Each path is read at most once.
+- Q3, pairing. Git pairs filtered files on what the filter stores, so it misses an edited move (trial T3), and an unstaged destination never enters the private batch (Part C). `pairFilteredMoves` writes each filtered `D` entry's base side to `old/d<i>` and each filtered `A` file on disk to `new/a<j>`, in a scratch folder under `scratchParent`. It then runs one `git diff --no-index -M --numstat` there, with an empty attributes file and `GIT_ATTR_NOSYSTEM=1`, using the fixed `DIFF` options. A reported pair becomes `R` with that diff's counts. Unpaired files keep their own counts. A deletion still keeps Git's count. It runs only when there is both a filtered deletion and a filtered addition.
+- Q3, recount. Filtered `M` and Git-paired `R` entries are recounted against the same base side (`rawCount`). The filter lookup now also covers deletions and the old names of moves, in the same single `check-attr` call.
+- A1 and F1 both hold. With a trusted pointer driver, a move counts its edited lines. With the F1 filter (`clean = head -n 1`, no smudge) there is no smudge to trust, so every count is still raw disk bytes against stored bytes.
+
+### Trials (Part D)
+
+Scripts in `$TMPDIR/r31md/`. The pointer filter is `clean.sh` and `smudge.sh` (store by sha256, three-line pointer, smudge passes non-pointers through). Git 2.46.0, macOS.
+
+| Trial | Result |
+|---|---|
+| T1 `t1.mjs`: `git diff --no-index -M` over two folders | Pairs across folders: `R100 old/d0 new/a0`. Unpaired files stay `A` and `D` |
+| T2 `t1.mjs`: `cat-file --filters HEAD:a.big` | Pointer filter: stored blob 3 lines, `--filters` 900 lines, marker `smudge`. So it runs the configured smudge command. Deleted on disk: same. `head -n 1` with no smudge: 1 line, no command. Path missing at base: exit 128 |
+| T3 `t1.mjs`: Git's own pairing of a pointer move | Unchanged staged: `0 0 a.big => b.big`. Edited staged: `D -3`, `A +3`, not paired. Unstaged: only `D -3` |
+| T4 `t2.mjs`, `t4.mjs`: `-z --numstat` of `--no-index` | Same-named files are compared directly, so names must differ. Every entry is a pair, and an unpaired file has `/dev/null` on its other side |
+| T5 `t2.mjs`: `git config --show-scope --get-all` | `global\tcat`, `local\tevil`, both lines when both are set, `command\tx` for `-c`, exit 1 when unset |
+| `t3.mjs` on b58eaf0, then on Part D: Git calls on ordinary changes | One modified and one untracked file: 9 calls on both. Adding a deletion: 13 calls on both. Same results |
+| `t3.mjs`, driver in global config | Unchanged move: b58eaf0 903 lines in all three states, Part D `R a.big>b.big +0-0`. Edited move: b58eaf0 904, Part D `R +1-0`. The smudge runs once. The clean never runs unstaged. Staged and committed show `clean,clean` on both libraries: that is Git's own diff of the tracked file |
+| `t3.mjs`, driver in the repo's own config | 903 and 904 in every state on both libraries. No smudge runs |
+| `t3.mjs`, hostile smudge in global config (`cat` of the file on disk), 1,800 lines | b58eaf0: 1,803. Part D: 0, for an edit and for a move. This is the trust boundary (Q4) |
+| `t3.mjs` repeated 3 times | Counts identical. Whether Git's own diff re-cleans a staged file (`clean,clean`) varied once between runs. That is Git's index stat check, and it happens on b58eaf0 too |
+
+### Regression Evidence (Part D)
+
+Q2 red. The new conformance check `coverage-versioned` ran against the b58eaf0 validator: `npm run conformance:test` exit 1, `57/58 conformance checks passed`. The direct run showed `multi-v1.md does not declare manifest_id R2` and `R3`. Violations, same validator: exit 1, `240/241 violations detected`. `jx` was `[WRONG] … rejected by the right rule, but the output also contradicts it`, because the v1 review was blamed for R2. `jy` passed. It is a guard: a fix that judged a review only against its own version would fail it. Q2 green: conformance exit 0, `58/58`, and violations exit 0, `241/241`. One intermediate run failed `shipped-neutrality` (a tracker ID in a source comment) and fixture `ha` (changed wording). Both were fixed before the green run.
+
+Q3 red. `npm run change:test` with the Part D runner, and `git diff --quiet b58eaf0 -- bin` confirming the library was unchanged: exit 1, `112/116 change checks passed`, `4 check(s) failed`. All four failures were assertions. Q3 green: exit 0, `116/116 change checks passed`. Output: `$TMPDIR/r31md/red.out`, `$TMPDIR/r31md/final-change:test.out`.
+
+| Check | Expected | Observed on b58eaf0 | After the fix |
+|---|---|---|---|
+| list-Q3-pointer-move | Trusted pointer driver, unchanged move of 900 lines: `R a.big>b.big +0-0` unstaged, staged and committed | FAIL: unstaged `D -3` plus `A +900`. Staged and committed `R +900 -3` | PASS |
+| list-Q3-pointer-edited-move | One line changed and one appended: `R +2 -1` in every state | FAIL: `D -3` plus `A +901` in every state | PASS |
+| list-Q3-pointer-edit | The same edit in place: `M +2 -1` in every state | FAIL: `M +901 -3` in every state | PASS |
+| list-Q3-filter-runs | Unstaged pointer move: the configured commands that run are exactly one smudge | FAIL: `[]` | PASS |
+| size-Q3-local-smudge | Driver in the copy's own config, with a smudge that prints the file on disk. A move and an edit to 1,800 lines both give too-big at 1,800 or more | PASS (guard) | PASS |
+| size-Q3-F1-filtered-deletion | The F1 filter, with the deleted file filtered too. A 900-line new file gives too-big at 899 or more, unstaged, staged and committed | PASS (guard) | PASS |
+
+The existing `size-F1-filter-untracked`, `-staged` and `-committed` and `list-F1-filter-command` (the F1 attack with and without a deletion, in all three states) passed before and after. So did the other 104 checks. That is the before and after comparison for the widened filter lookup and the new pairing step (Workflow 6b).
+
+### Command Results (Part D)
+
+| Command | Area | Outcome | Notes |
+|---|---|---|---|
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Part D entry | pass (0) | check-council-record: ok |
+| node src/workflow/validators/check-manifest-coverage.mjs --dir (3 new fixtures), b58eaf0 validator | Q2 red | fail (1) each | `multi-v1.md does not declare manifest_id R2`. jx 2 issues. jy 1 issue |
+| npm run conformance:test | Q2 red | fail (1) | 57/58 conformance checks passed |
+| npm run violations:test | Q2 red | fail (1) | 240/241 violations detected |
+| npm run conformance:test | Q2 green | pass (0) | 58/58 conformance checks passed |
+| npm run violations:test | Q2 green | pass (0) | 241/241 violations detected |
+| node src/workflow/validators/check-open-items.mjs | OI-138 | pass (0) | check-open-items: ok |
+| node $TMPDIR/r31md/t1.mjs, t2.mjs, t4.mjs | Q3 trials | pass (0) | See Trials |
+| npm run change:test | Q3 red, b58eaf0 library | fail (1) | 112/116 change checks passed, 4 check(s) failed |
+| npm run change:test | Q3 first green | pass (0) | 116/116 change checks passed |
+| node $TMPDIR/r31md/t3.mjs (b58eaf0, then Part D) | Q3 cost and trust | pass (0) each | See Trials |
+| npm run build | Part D final | pass (0) | copied  bin/prompts.mjs |
+| npm run validate | Part D final | pass (0) | render-adapters: adapter shims are current |
+| npm run change:test | Part D final | pass (0) | 116/116 change checks passed |
+| npm run verify:test | Part D final | pass (0) | 87/87 verify checks passed |
+| npm run root-resolution:test | Part D final | pass (0) | 28/28 root-resolution drift checks passed |
+| npm run violations:test | Part D final | pass (0) | attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error |
+| npm run conformance:test | Part D final | pass (0) | 58/58 conformance checks passed |
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Part D final | pass (0) | check-council-record: ok |
+| git diff --numstat 5163052 -- bin test src | Part D size | pass (0) | change.mjs 238/33, config.mjs 4/2, check-manifest-coverage.mjs 13/4, change suite 745/6, conformance runner 11/0, violations runner 5/0. 1,016 added and 45 removed, 1,061 lines. The 15 new fixture files (225 lines) are untracked, so numstat leaves them out |
+| git diff --check | Part D | pass (0) | No output |
+
+`npm run build` left no tracked drift. `dist/` and the root `validators/` are gitignored, and `git status --short` lists only the paths in Scope (Part D).
+
+### Questions (Part D)
+
+- **Q4 — not blocking. Is a smudge in the person's global or system config trusted to supply a filtered file's base?** A1 for Git LFS needs the base as checkout writes it, and that is only reachable through the configured smudge (T2). A smudge can print anything. Set in global config, one that prints the file on disk makes a 1,800-line change count 0 (Trials). Options: (a) trust global and system scope only, as built. A driver in the copy's own config is not trusted, and its files count against the stored bytes. The same line as Q8, which trusts the person's global excludes file and not the copy's own rules. `git lfs install` writes its driver globally. (b) Trust any scope. Then the copy's own `.git/config` can hide any filtered change, which reopens F1 in another form (`size-Q3-local-smudge`). (c) Trust no smudge. Then A1 fails for Git LFS, which is Part C's behavior. **Recommendation: (a).** It meets all three Q3 properties, follows the existing Q8 trust line, and fails closed for every untrusted driver. A repo that runs `git lfs install --local` gets Part C's counts, which overcount. They never undercount.
+  - Decision: option (a), trust a smudge only from global or system config, as built. Recorded by the orchestrator (Claude Code) on 2026-12-30 under the standing delegation for this release's checkpoint decisions. Reason: it matches Q8's line for ignore rules, and `git lfs install` writes to global config by default. The orchestrator's own trial (an LFS-like pointer filter in global config, then the same filter in the repo's config) gave: global, pure move and a 3-line edited move under the limit, `head -n 1` attack `too-big:1801`; repo config, pure move `too-big:901`, edited move `too-big:904`, attack `too-big:1801`.
+- Known limit, not a question. Pairing covers only filtered files on both sides. A move between a filtered name and an unfiltered one (`a.txt` to `a.big`) is still counted as a deletion plus an addition, which fails closed.
+
+### Architecture Notes (Part D)
+
+- role: Senior Engineer
+- decision: Q2, a review is checked against tasks of its version or lower (orchestrator's rule). `check-scope-fence` stays as it is (OI-138).
+- decision: Q3, a trusted smudge for the base side, plus pairing again on real content in a scratch `--no-index` diff. Chosen by trial (Trials). This needs Q4.
+- tradeoff: the trusted smudge is one extra configured command per filtered base path. For Git LFS that reads the stored object, the full file size. The disk side was already read in full under Q1(b).
+- constraint: `git config --show-scope` needs Git 2.26 or later. That is older than `add --sparse`, which Part C already requires.
+- assumption for Review and Test: Windows. The suite's pointer filter is a Node script called through Git's shell, with forward-slash quoted paths, as `list-F1-filter-command` already does. Only the `windows-latest` CI run proves it.
+- downstream: CHANGELOG states that an LFS move counts 0 and an edit counts its edited lines, under a driver in global or system config.
+
+### Branch / Repo Status (Part D)
+
+| Moment | Branch | Status | Notes |
+|---|---|---|---|
+| Entry | feat/wp-r31m-v2-fixes | clean | HEAD b58eaf0 |
+| Handoff | feat/wp-r31m-v2-fixes | M CHANGELOG.md, M bin/lib/change.mjs, M src/workflow/validators/check-manifest-coverage.mjs, M test/run-change-tests.mjs, M test/run-conformance-tests.mjs, M test/run-violation-tests.mjs, M workflow/artifacts/open-items.yaml, M this task, ?? the three new fixture folders | Only declared paths. Nothing staged |
+
+Outside the worktree: one manual run of `clean.sh` from the worktree resolved its store with `git rev-parse --git-common-dir`. That created the main checkout's `.git/ptr/` with one 4-byte file, named by its sha256 and starting `911169dd`. Removing it was denied in this session. Git ignores unknown folders under `.git`. It needs to be removed by hand. After that, every filter ran only inside scratch repos under `$TMPDIR`.
+
+### Phase Completion Log (Part D)
+
+| Phase | Status | Completed | Notes |
+|---|---|---|---|
+| Part D — Q2 and Q3 | complete | 2026-12-30 | Q2 fixed, with 1 conformance and 2 violations fixtures red then green. Q3 built by trial, with 4 checks red then green and 2 guards. All repo checks pass. Q4 is open and does not block |
