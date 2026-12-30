@@ -114,3 +114,6 @@ jobs:
 
       - name: Run verify tests
         run: npm run verify:test
+
+      - name: Run change tests
+        run: npm run change:test

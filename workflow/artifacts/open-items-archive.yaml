@@ -594,3 +594,11 @@ items:
     first_seen_run: release-1.1.0-pre-dispatch-triage-v1
     resolution: "Closed by wp-r25-prerelease-hardening-v1 Phases 3, 6 and 8. model_tier (cheap|standard|deep) and effort (low|standard|high|very-high|max) are independent axes in agent-behavior.yaml and repo-profile tuning, settable globally and per phase; depth gained operational meaning for all three of its values. The tier is BLOCKING at setup — an unresolved tier refuses every phase that can dispatch a council, derived from the resolved council.per_phase map rather than a phase literal, and keyed on the resolved VALUE with no global default, since a default would be this package choosing a spend level on the user's behalf. Portability is by tier-and-mapping, not model ids: five adapter council-member.md templates each state what their host can and cannot honour, and the two hosts with no per-member effort control record the axis as `unavailable` rather than pretending. Evidence: checkpoint-approval:test 13/13 including both advertised remedies, tuning-merge:test 18/18, nine rejection fixtures, finding-closure:test 53/53. NOT CLOSED BY THIS ITEM: whether a host actually honours the rendered definition is unobservable from this repository and is the first entry in docs/release-checklist.md's manual section."
     closed_in_run: wp-r25-prerelease-hardening-v1
+  - id: OI-122
+    source: follow-up
+    owner: user
+    next_action: "Update the Notion WP-R31l page: it said commands run \"through the shell\". The user's Think decision (brief Q1, workflow/artifacts/briefs/wp-r31l-checks-run-by-code-v1.md) replaced that with no shell: each command is one program plus its arguments, the verdict is that program's exit code, and shell syntax is refused with exit 2."
+    status: done
+    first_seen_run: wp-r31l-checks-run-by-code-v1
+    resolution: "Done on 2026-12-28 at the user's request after PR #81 merged. The Notion WP-R31l page's \"Each goes through the shell\" bullet now describes the shipped no-shell rule (program plus arguments found on PATH/PATHEXT, exit code is the result, shell syntax refused with exit 2, the Windows .cmd route and its refused characters) and cites brief Q1. The page's two Acceptance boxes are ticked, Status is Done, PR is #81 and Shipped Date is 2026-12-28."
+    closed_in_run: wp-r31l-checks-run-by-code-v1

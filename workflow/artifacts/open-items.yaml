@@ -281,12 +281,6 @@ items:
     next_action: "Two lifecycle enum gaps carried from WP-R18 and still open. `council.cap_source` has no value for a cap the USER raised mid-session — only `configured` and `council-default` exist. `finding-quality.closed_in_phase` has no member for work that returns to Build: WP-R25's Phase 8 was exactly that shape (a Build-phase remediation pass after Review) and had to record `review`, which the schema's own description permits but describes as the exception."
     status: open
     first_seen_run: wp-r25-prerelease-hardening-v1
-  - id: OI-122
-    source: follow-up
-    owner: user
-    next_action: "Update the Notion WP-R31l page: it still says commands run \"through the shell\". The user's Think decision (brief Q1, workflow/artifacts/briefs/wp-r31l-checks-run-by-code-v1.md) replaced that with no shell: each command is one program plus its arguments, the verdict is that program's exit code, and shell syntax is refused with exit 2."
-    status: open
-    first_seen_run: wp-r31l-checks-run-by-code-v1
   - id: OI-123
     source: follow-up
     owner: workflow owner
@@ -308,7 +302,7 @@ items:
   - id: OI-126
     source: follow-up
     owner: workflow owner
-    next_action: "Add a phase-gating rule to the plan template and lifecycle-plan skill: each phase's exit checks must be passable with only that phase's and earlier phases' work; a new test suite is wired into CI and conformance in the phase that adds it. WP-R31l's plan added verify:test in Phase 1 but wired it in Phase 7, leaving conformance r22 and finding-closure F1.2 red for six phases, and gated Phases 4-5 on a CLI Phase 6 built."
+    next_action: "Add a phase-gating rule to the plan template and lifecycle-plan skill: each phase's exit checks must be passable with only that phase's and earlier phases' work; a new test suite is wired into CI and conformance in the phase that adds it. WP-R31l's plan added verify:test in Phase 1 but wired it in Phase 7, leaving conformance r22 and finding-closure F1.2 red for six phases, and gated Phases 4-5 on a CLI Phase 6 built. WP-R31m (2026-12-29) wired its suite in Phase 1 but still named its gate groups by topic: match-in-check and several list-/ignore-/env- checks call the full checkChange, which only Phase 4 completed. Add: group a phase's gate checks by the function they call, not the topic they test."
     status: open
     first_seen_run: wp-r31l-checks-run-by-code-v1
   - id: OI-127
@@ -323,3 +317,39 @@ items:
     next_action: "Check whether the other suites leak temp folders on every run: about 200 agentsmyth-lift-*, agentsmyth-write-*, agentsmyth-contain-*, agentsmyth-emptybundle-* and agentsmyth-mutation-* folders sit in the macOS temp folder. Run each suite once and compare counts before and after; fix any suite that leaves folders. verify:test itself leaves none (6 before, 6 after a full run on 2026-12-28)."
     status: open
     first_seen_run: wp-r31l-checks-run-by-code-v1
+  - id: OI-129
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31d: keep agent-tool state out of the run's work tree, or cover it with a committed .gitignore. checkChange (WP-R31m) trusts only ignore rules from a .gitignore at the starting commit and the person's global excludes (Q8, RI10). Files an agent tool hides through .git/info/exclude are therefore outside-plan, for example Claude Code's .claude/scheduled_tasks.lock and .claude/worktrees/ (verify T1, 2026-12-29). The user chose option (a): checkChange stays as it is, and the run's copy handles it."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-130
+    source: follow-up
+    owner: workflow owner
+    next_action: "Bring the Notion pages up to date with WP-R31m as built. On the WP-R31m page: Q2 fixed matcher (not globToRegex); Q5 every rule a file breaks is reported; Q6 generated files refused in step tests; Q8 only starting .gitignore lines and the global excludes are trusted; add Q3 (generated-only is nothing-changed), Q4 (a rename counts its edited lines), Q7 (throw when nothing can be judged) and the step-tests rename/delete refusal; set status, PR #82 and the shipped date after merge. On the WP-R31d page: OI-129 (agent-tool state in the run's work tree)."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-131
+    source: follow-up
+    owner: workflow owner
+    next_action: "check-artifacts finds an upstream brief's manifest with /## Requirement Manifest[\\s\\S]*?.../ and no line anchor, so an inline mention such as the text See `## Requirement Manifest`. matched first and every manifest ID read as undeclared (WP-R31m Build, Phase 6). Anchor the heading to a line start (multiline ^## ) and add a violations fixture with an inline mention before the real section."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-132
+    source: follow-up
+    owner: workflow owner
+    next_action: "src/workflow/validators/lib.mjs parseYaml reads a double-quoted list item that contains a colon and a space as a one-key mapping, quotes included in the key. Ship's orchestration.blockers with such an item failed check-artifacts with expected type string, got object (WP-R31m Ship, 2026-12-29). bin/lib/yaml.mjs reads the same text correctly. Fix the list-item path to treat a quoted scalar as a scalar, and add the form to the YAML fixtures. It ships to consumers, so their artifacts hit it too."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-133
+    source: follow-up
+    owner: workflow owner
+    next_action: "Make suites fail locally where CI would: a git commit in a scratch repo with no identity passed on macOS (git guessed one from the host name) and failed on the ubuntu and windows runners (PR #82 run 52529622318, list-submodule-config). Set user.useConfigOnly=true in each suite's isolated git config (change:test's empty global config is the obvious place) and run every suite once that way to find other reliance on a guessed identity."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-134
+    source: follow-up
+    owner: user
+    next_action: "Decide before WP-R31d/WP-R31r cut loop packages: under Q1 every non-generated line counts toward too-big, tests included. WP-R31m itself is 1,585 changed lines against the 800 default, 836 of them its test suite, so a package with a full test suite cannot pass its own check. Options: keep it and cut packages smaller; count tests separately or not at all; or raise the default. A product decision for the user."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v1

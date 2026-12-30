@@ -52,6 +52,6 @@ Propose-only, as a template update.
 
 ## Curator Marks
 
-- promoted-to-curated: none
+- promoted-to-curated: LC-1 → CL-1, LC-2 → CL-2, LC-3 → CL-3 (2026-12-28, at the user's request)
 - consolidated-with: none
 - rejected-as-not-general: none

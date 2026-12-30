@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ended. Ctrl-C ends everything and exits 130.
 - The package's entry point is now `bin/cli.mjs`. 2.0.0 commands live in `bin/lib/`, and every 1.x
   command still runs from `bin/agentsmyth.mjs`.
+- `checkChange` in `bin/lib/change.mjs` says whether a package's change stayed inside its package,
+  from git and the files on disk alone, never from an agent's account of its work (WP-R31m). It
+  compares the files with the commit the package started from, so an agent's own commits hide
+  nothing, and refuses a file the plan didn't name, a change to `standards.yml`, `workflow/config/`,
+  `workflow/checks/`, `workflow/pages/` or `paths.protected`, a changed, renamed or deleted test while
+  building, a non-test file while writing tests, and more changed lines than house-rules'
+  `override.CORE-REVIEW-001.fail_lines` (800 by default). Files in `paths.generated_outputs` are
+  allowed while building and not counted. A file hidden by an ignore rule added during the package,
+  or by `.git/info/exclude`, still counts.
 
 ### Changed
 
@@ -38,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run by npm through its own shell, and `verify` judges the exit code npm reports.
 - A process that leaves its process group (a daemon that calls `setsid`) is not ended. On Windows,
   which has no process groups, a process a finished command leaves running is not ended either.
+- `checkChange` doesn't see files hidden by a rule that was already in a `.gitignore` when the
+  package started, or by the person's own global excludes file, such as `node_modules/` or `dist/`.
+  Such files are never committed.
 
 ## [1.1.1] - 2026-10-12
 
