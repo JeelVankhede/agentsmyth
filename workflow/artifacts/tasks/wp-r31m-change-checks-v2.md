@@ -532,3 +532,88 @@ Outside the worktree: one manual run of `clean.sh` from the worktree resolved it
 | Phase | Status | Completed | Notes |
 |---|---|---|---|
 | Part D — Q2 and Q3 | complete | 2026-12-30 | Q2 fixed, with 1 conformance and 2 violations fixtures red then green. Q3 built by trial, with 4 checks red then green and 2 guards. All repo checks pass. Q4 is open and does not block |
+
+## Part E — Round 2 fixes
+
+Build, 2026-12-30. `git status --short --branch` showed only `## feat/wp-r31m-v2-fixes` at `e0d2b41`. The v2 brief and plan are ready. The task reached Review, which blocked on G1, G2 and G3. Round 2 in `workflow/artifacts/reviews/wp-r31m-change-checks-v2.md` supplies the findings. The user returned this package to Build. Entry gate `node bin/cli.mjs check --phase build --slug wp-r31m-change-checks` exited 0, `check-council-record: ok`.
+
+### Review Q5 decision
+
+Decided by the user in chat on 2026-12-30: a file with a `filter` or `working-tree-encoding` attribute is counted
+from its real contents (stored blob against disk bytes), never through a smudge or any configured filter. Part D's
+trusted-smudge base is removed. A pure move of such a file counts as a rewrite; A1 still holds for every other file.
+This supersedes Part D's Q3/Q4 design. The Q2 validator fix of Part D stays.
+
+### Scope (Part E)
+
+- `bin/lib/change.mjs` — G1, G3, G5 raw counts and G2 private index — IDs: R1, R2, R8, R16, R17, RI1, RI3, RI7, RI11
+- `test/run-change-tests.mjs` — four red-first checks and Q5 expectations — IDs: R10, R1, R2, R8, R16, RI3, RI11
+- `workflow/artifacts/tasks/wp-r31m-change-checks-v2.md` — Part E evidence — IDs: R11
+- `workflow/artifacts/open-items.yaml` — G4 deletion limit — IDs: R8
+- `CHANGELOG.md` — Q5 counting rule — IDs: RI9
+
+Run the four checks on the entry library, then after the fixes. Compare scratch pairing with and without the second diff under `$TMPDIR`. Require both sparse states, unchanged real index bytes, all three rewrite states and every repo check green. Record the size against 5163052. No dispatch or waiver.
+
+### Regression Evidence (Part E)
+
+Git 2.46.0, Node v24.11.0, macOS. All Git trials ran in scratch repositories under `$TMPDIR/r31me.mVxbaA3r`. The first `npm run change:test` used the copied `e0d2b41` library with four new checks and Part D's expectations. Exit 1, `116/120 change checks passed`, `4 check(s) failed`. The same command after the fixes exited 0, `121/121 change checks passed`, no skips.
+
+| Check | Expected and observed green (exit 0) | Observed red on e0d2b41 (exit 1) and reason |
+|---|---|---|
+| list-G1-encoding-filter | Global pass-through clean and smudge plus UTF-16LE. Unstaged, staged and committed: `M f.txt +1800-50`, too-big at 1850 | All three `M +0-0`, `[]`. The converted base contained NUL bytes |
+| list-G2-sparse-index | v1: `D in/keep.txt -1`, `A out/n.txt +4`. With a second addition, also `A in/new.txt +3`. Real index bytes identical | Both threw `git add failed: hint: The sparse index is expanding to a full index`. The private add used the sparse index. Real index bytes stayed identical |
+| size-G5-encoding-only | UTF-16LE alone in `.git/info/attributes`. All three states: `M f.txt +1800-50`, too-big at 1850 | All three `M +1-50`, `[]`. Git read the ASCII rewrite as UTF-16LE |
+| size-G3-pointer-store (S2) | Global pointer driver, replacement bytes under `.git/ptr/<old oid>`. `M a.dat +1800-3`, too-big at 1803, no smudge | `M +0-0`, `[]`. The smudge returned the replacement bytes as the base |
+
+### Changed expectations (Part E)
+
+Q5 replaces the smudged base with the stored blob and counts attributed moves as rewrites. The second `npm run change:test` on e0d2b41 exited 1, `111/121 change checks passed`, `10 check(s) failed`. The four above, the four Q3 changes below and two guards failed. All passed after the fix.
+
+| Check | Part D | Part E under Q5 |
+|---|---|---|
+| list-Q3-pointer-move | `R a.big>b.big +0-0` in every state | Unstaged `D a.big -3` and `A b.big +900`. Staged and committed `R a.big>b.big +900-3`. Too-big at 903 in each |
+| list-Q3-pointer-edited-move | `R +2-1` in every state | `D a.big -3` and `A b.big +901` in every state. Too-big at 904 |
+| list-Q3-pointer-edit | `M +2-1` in every state | `M +901-3` in every state. Too-big at 904 |
+| list-Q3-filter-runs | Unstaged move ran `['smudge']` | `[]`. No configured command supplies the base |
+
+The two guards were `list-RI11-isolated-index` (G2, all four private calls now require `index.sparse=false`, with one attribute lookup overall) and `size-Q5-raw-move` (Q5, 1800 lines for a 900-line pass-through move, zero for a binary edit). The latter saw no too-big on entry. The F1 checks, both Q3 size guards and the ordinary A1 checks passed before and after.
+
+### Implementation and trials (Part E)
+
+- `node pairing.mjs` in the scratch repo compared the library with a trial copy using `cat-file blob` and no second pairing pass. First exit 1, `Node.js v24.11.0`, wrong v1 import path. Second exit 1, same last line, sparse checkout removed the output folder. Fixed the import and created the folder before writing. The before and after runs each exited 0, `G4 D a.dat +0-3 D b.dat +0-3`. The same script checked both sparse states against the 5163052 library.
+- With a three-line pointer, both versions gave 903 for the pure move and 904 with a line appended in every state. With a pass-through driver, the extra scratch `--no-index -M` pass turned an unstaged 900-line move into `R +0-0`. Without that pass it was `D -900` and `A +900`. Removed the pass. Git still pairs staged and committed moves, so `rawCount` counts both sides of an attributed R in full. The final trial gave 1800 for the pure pass-through move and 1801 with the extra line in every state. Plain moves kept `R +0-0` and `R +1-0` respectively.
+- `readEntries` reads the initial name stream before private indexing. The candidates, changed paths and old names of renames supply one `git check-attr -z --stdin filter working-tree-encoding` call. The private view can only add candidates or pair these names differently. A D or R can supply a source. The private add, listing and both diffs use `-c index.sparse=false`.
+- Conditional preservation check, `bin/lib/change.mjs` at e0d2b41. The name parser keeps R, C, A, D and M handling. The former deletion probe at 221–226 is now the D/R test. Folder and converted candidates stay outside the batch. Indexed restorations, missed paths, recreated deletions, non-files, binary guards and strict numstat errors retain their paths. Q5 removes the scope checks, smudge fallback, cache and scratch pairing branches at 299–356. The trial above covers the pairing change. The ordinary scratch recount for text remains.
+- G4 is OI-139. A deleted file has no disk bytes. The two three-line pointers in the trial contributed six removals. The workflow owner has the follow-up. Q2's validator remains in place.
+
+### Architecture Notes (Part E)
+
+- Senior Engineer. The SDK keeps synchronous exports, findings and Error handling. Q5 changes counts for attributed files. Git can still run its own clean filter when inspecting tracked files. The checker uses only stored bytes and disk bytes for the count.
+- The interface and quality checks cover the changed library boundary. The four regressions assert exact entries and findings through real Git. The private call observer and the sparse byte comparison cover isolation. The S2 marker and F1 guards cover filter execution. No dependency or credential change. Ship owns Windows evidence.
+- Scope fence passed. The five paths above matched the user-directed Part E scope. No unrelated edits, staging or waivers in the worktree. The branch advanced to 816b3f0 during Build. `git diff --stat e0d2b41 816b3f0` showed only the review heading correction. The library and suite baseline stayed at e0d2b41.
+
+### Command Results (Part E)
+
+Build, validation and the gate ran at the worktree root. The suites ran on copies under `$TMPDIR/r31me.mVxbaA3r`. For the final verify run, `suite/` held the tracked files, built outputs and existing YAML dependency. Its own Git index listed the YAML files. The npm cache was inside the scratch folder.
+
+| Command | Area | Exit | Last line or evidence |
+|---|---|---|---|
+| npm run validate | Entry scope | 1 | Node.js v24.11.0. The review lacked the exact Findings heading. Corrected in 816b3f0 |
+| npm run change:test | Red, e0d2b41 | 1 | 4 check(s) failed |
+| npm run change:test | Red, e0d2b41 with Q5 expectations | 1 | 10 check(s) failed |
+| npm run verify:test | First scratch copy | 1 | Node.js v24.11.0. Missing yaml package |
+| npm run verify:test | After copying yaml | 1 | 84/87 verify checks passed. Empty scratch index and two pack failures |
+| npm pack --dry-run --json | Scratch diagnosis | 255 | npm error You can rerun the command with `--loglevel=verbose` to see the logs in your terminal. EPERM in the default cache |
+| npm run build | Final | 0 | copied  bin/prompts.mjs |
+| npm run validate | After 816b3f0 and after task updates | 0 | render-adapters: adapter shims are current |
+| npm run change:test | Final | 0 | 121/121 change checks passed |
+| npm run verify:test | Final, scratch npm cache | 0 | 87/87 verify checks passed |
+| npm run root-resolution:test | Final | 0 | 28/28 root-resolution drift checks passed |
+| npm run violations:test | Final | 0 | attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error |
+| npm run conformance:test | Final | 0 | 58/58 conformance checks passed |
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Final | 0 | check-council-record: ok |
+| git diff --numstat 5163052 -- bin test src | Size | 0 | 1307 added, 62 removed. The 225 fixture lines are already tracked |
+| git ls-files --others --exclude-standard -- bin test src | Size | 0 | Empty. Zero untracked fixture lines |
+| git diff --check | Scope | 0 | No output |
+
+Total 1369 lines, 131 below the 1500 warning. `git status --short --branch` at handoff showed `feat/wp-r31m-v2-fixes`, with only the five scoped files modified. Build Part E complete on 2026-12-30. No blockers or open questions for Build. Next phase Review, Round 3.

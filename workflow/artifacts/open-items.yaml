@@ -371,3 +371,9 @@ items:
     next_action: "src/workflow/validators/check-scope-fence.mjs:190-199 reads planCandidates[0], the first plan for the slug whatever the task's version, so a v2 task's `- path` Changed Files lines are fenced against the v1 plan. WP-R31m v2 Part C worked around it by writing its Changed Files as a table (IDs first), which the fence does not read as paths; in `- path` form, the task itself and bin/lib/config.mjs failed Phase 10 of the v1 plan (3 issues). Fence a task of version N against the plan of the same version, as check-manifest-coverage now pairs a review with tasks of version N or lower, and add a conformance fixture with two plan versions plus a violations fixture for a v2 path outside the v2 plan."
     status: open
     first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-139
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 Review Round 2 G4. A deleted filtered file has no disk copy. Under Q5 the size check can only count the stored blob. Deleting two 900-line files stored as three-line pointers counts six removals, below the 800-line limit. Decide whether to flag such deletions separately without running a configured filter. Cover unstaged and committed deletions."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2

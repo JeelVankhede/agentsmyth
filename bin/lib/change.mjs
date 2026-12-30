@@ -146,6 +146,8 @@ function git(cwd, args, { input, allowFail = false, env = gitEnv() } = {}) {
   // Even a read can refresh the live index or run a configured filesystem monitor.
   const safe = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.splitIndex=false'];
+  // A sparse index must expand consistently across the private add, listing and both diffs (G2).
+  if (env.GIT_INDEX_FILE) safe.push('-c', 'index.sparse=false');
   const r = spawnSync('git', [...safe, ...args], { cwd, env, input, maxBuffer: MAX_BUFFER });
   if (r.error) throw new Error(`checkChange: git could not start: ${r.error.message}`);
   if (r.status !== 0 && !allowFail) throw new Error(`checkChange: git ${args[0]} failed: ${String(r.stderr).trim()}`);
@@ -199,34 +201,60 @@ function compareWithAdditions(top, base, paths) {
       '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: paths.join('\0') + '\0', allowFail: true });
     if (add.status !== 0 && add.status !== 1) throw new Error(`checkChange: git add failed: ${String(add.stderr).trim()}`);
     const indexed = new Set(split0(git(top, ['ls-files', '-z'], { env }).stdout));
-    return { ...diffStreams(top, base, env), indexed };
+    return { entries: readEntries(top, base, env), stats: diff(top, base, '--numstat', env), indexed };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
 
-function diffStreams(top, base, env) {
-  const diff = flag => git(top, [...DIFF, flag, base, '--'], { env }).stdout;
-  return { names: diff('--name-status'), stats: diff('--numstat') };
+function diff(top, base, flag, env) {
+  return git(top, [...DIFF, flag, base, '--'], { env }).stdout;
 }
 
-function compare(top, base, candidates, filtered) {
+function readEntries(top, base, env) {
+  const entries = new Map();
+  const names = split0(diff(top, base, '--name-status', env));
+  for (let i = 0; i < names.length; i++) {
+    const code = names[i];
+    if (!code) continue;
+    const kind = code[0];
+    if (kind === 'R' || kind === 'C') {
+      const from = names[++i];
+      const to = names[++i];
+      entries.set(to, kind === 'R' ? { path: to, status: 'R', from } : { path: to, status: 'A' });
+    } else {
+      const path = names[++i];
+      entries.set(path, { path, status: kind === 'A' || kind === 'D' ? kind : 'M' });
+    }
+  }
+
+  return entries;
+}
+
+function compare(top, base, candidates) {
   try {
-    // Folders (a nested repo) and filtered files stay out of the batch: they are counted from
-    // disk, and Git never runs a configured filter on a file that was never tracked (Review F1, F2).
-    const batch = candidates.filter((p) => !p.endsWith('/') && !filtered.has(p));
-    // Look for sources before pairing. Even a staged rename may have another,
-    // better destination among the eligible files on disk.
-    if (batch.length) {
-      const deleted = git(top, [...DIFF, '--no-renames', '--diff-filter=D', '--name-only', base, '--']);
-      // A path in the private index was examined, even an identical restoration that
-      // appears in neither stream. Only the others need a disk count.
-      if (deleted.stdout.length) {
-        const { names, stats, indexed } = compareWithAdditions(top, base, batch);
-        return { names, stats, remaining: candidates.filter((p) => !indexed.has(p)) };
+    const entries = readEntries(top, base);
+    // The private comparison can pair these names differently, but it can only add candidates.
+    // Look up both attributes for the whole set before deciding which files Git may index.
+    const paths = new Set(candidates);
+    let hasSource = false;
+    for (const entry of entries.values()) {
+      paths.add(entry.path);
+      if (entry.from !== undefined) paths.add(entry.from);
+      if (entry.status === 'D' || entry.status === 'R') hasSource = true;
+    }
+    const raw = rawPaths(top, [...paths]);
+    if (hasSource) {
+      // Keep nested repos and converted files out of the private batch (F1, F2).
+      const batch = candidates.filter((path) => !path.endsWith('/') && !raw.has(path));
+      if (batch.length) {
+        const result = compareWithAdditions(top, base, batch);
+        // Even an identical restoration can be indexed without appearing in either stream.
+        const remaining = candidates.filter((path) => !result.indexed.has(path));
+        return { entries: result.entries, stats: result.stats, remaining, raw };
       }
     }
-    return { ...diffStreams(top, base), remaining: candidates };
+    return { entries, stats: diff(top, base, '--numstat'), remaining: candidates, raw };
   } catch (cause) {
     throw new Error(`checkChange: Git comparison failed: ${cause.message}`, { cause });
   }
@@ -280,91 +308,30 @@ function recount(top, oldBuf, newBuf) {
 
 const split0 = (buf) => buf.toString('utf8').split('\0');
 
-// Paths whose `filter` attribute names a driver, mapped to that driver. Git counts what the filter
-// stores, so these are counted again from the bytes on disk (Review F1, Q1).
-function filteredPaths(top, paths, found = new Map()) {
-  if (!paths.length) return found;
-  const out = split0(git(top, ['check-attr', '-z', '--stdin', 'filter'], { input: paths.join('\0') + '\0' }).stdout);
+// Git may count converted content. Q5 uses the stored blob and disk bytes for either attribute.
+function rawPaths(top, paths) {
+  const raw = new Set();
+  if (!paths.length) return raw;
+  const args = ['check-attr', '-z', '--stdin', 'filter', 'working-tree-encoding'];
+  const out = split0(git(top, args, { input: paths.join('\0') + '\0' }).stdout);
   for (let i = 0; i + 2 < out.length; i += 3) {
-    if (!['unspecified', 'unset', 'set'].includes(out[i + 2])) found.set(out[i], out[i + 2]);
+    if (out[i + 2] !== 'unspecified' && out[i + 2] !== 'unset') raw.add(out[i]);
   }
-  return found;
-}
-
-// The base side of a filtered path. A pointer filter such as Git LFS stores a pointer, so the real
-// base is what checkout writes: the stored bytes through the driver's smudge. That runs a configured
-// command, and a smudge can print anything, so it is trusted only when every smudge and process
-// setting of the driver is the person's own (global or system config), as with ignore rules (Q8).
-// Otherwise the base stays the stored bytes, so a driver the copy itself configured hides no line (Q3).
-function baseReader(top, base, filtered) {
-  const trust = new Map();
-  const read = new Map();
-  const trusted = (driver) => {
-    if (!trust.has(driver)) {
-      const scopes = ['smudge', 'process'].flatMap((key) => git(top, ['config', '--show-scope', '--get-all', `filter.${driver}.${key}`], { allowFail: true })
-        .stdout.toString('utf8').split('\n').filter(Boolean).map((line) => line.split('\t')[0]));
-      trust.set(driver, scopes.length > 0 && scopes.every((scope) => scope === 'global' || scope === 'system'));
-    }
-    return trust.get(driver);
-  };
-  return (path) => {
-    if (!read.has(path)) {
-      const driver = filtered.get(path);
-      const smudged = driver && trusted(driver) ? git(top, ['cat-file', '--filters', `${base}:${path}`], { allowFail: true }) : null;
-      read.set(path, smudged?.status === 0 ? smudged.stdout : readBase(top, base, path));
-    }
-    return read.get(path);
-  };
-}
-
-// Moves of filtered files, paired again on real content: each deleted filtered file's base side
-// against each added filtered file on disk, in a scratch folder where no attribute applies. Git
-// pairs these on what the filter stores, so it misses an edited move, and it never sees an unstaged
-// one, since those files stay out of the private batch (Q3). Returns the paths it paired.
-function pairFilteredMoves(top, entries, filtered, baseOf) {
-  const gone = [...entries.values()].filter((e) => e.status === 'D' && filtered.has(e.path));
-  const added = [...entries.values()].filter((e) => e.status === 'A' && filtered.has(e.path) && isFile(top, e.path));
-  const paired = new Set();
-  if (!gone.length || !added.length) return paired;
-  const tmp = mkdtempSync(join(scratchParent(top), 'agentsmyth-change-'));
-  try {
-    mkdirSync(join(tmp, 'old'));
-    mkdirSync(join(tmp, 'new'));
-    // Distinct names, so only rename detection can pair two files.
-    gone.forEach((e, i) => writeFileSync(join(tmp, 'old', `d${i}`), baseOf(e.path)));
-    added.forEach((e, i) => writeFileSync(join(tmp, 'new', `a${i}`), readDisk(top, e.path)));
-    writeFileSync(join(tmp, 'attributes'), '');
-    const r = git(tmp, ['-c', `core.attributesFile=${join(tmp, 'attributes')}`, ...DIFF, '--no-index', '--numstat', 'old', 'new'],
-      { env: { ...gitEnv(), GIT_ATTR_NOSYSTEM: '1' }, allowFail: true });
-    if (r.status !== 0 && r.status !== 1) throw new Error(`checkChange: git diff failed: ${String(r.stderr).trim()}`);
-    const out = split0(r.stdout);
-    // Every entry is a pair. An unpaired file has /dev/null on its other side, which names no index.
-    const index = (name, folder) => Number(new RegExp(`^${folder}(\\d+)$`).exec(name.replace(/\\/g, '/'))?.[1]);
-    for (let i = 0; i < out.length; i++) {
-      const header = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(out[i]);
-      if (!header || header[3]) continue;
-      const from = gone[index(out[++i], 'old/d')];
-      const to = added[index(out[++i], 'new/a')];
-      if (!from || !to) continue;
-      entries.delete(from.path);
-      Object.assign(to, { status: 'R', from: from.path, added: Number(header[1]) || 0, removed: Number(header[2]) || 0 });
-      paired.add(to.path);
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-  return paired;
+  return raw;
 }
 
 const isFile = (top, path) => {
   try { return lstatSync(join(top, path)).isFile(); } catch { return false; }
 };
 
-// Lines from the bytes on disk, against the base side for a changed or moved file.
-function rawCount(top, baseOf, entry) {
-  const buf = readDisk(top, entry.path);
-  if (entry.status === 'A') return { added: hasNul(buf) ? 0 : countLines(buf), removed: 0 };
-  return recount(top, baseOf(entry.from ?? entry.path), buf);
+function rawCount(top, base, entry) {
+  const disk = readDisk(top, entry.path);
+  if (entry.status === 'A') return { added: hasNul(disk) ? 0 : countLines(disk), removed: 0 };
+  const stored = readBase(top, base, entry.from ?? entry.path);
+  if (entry.status !== 'R') return recount(top, stored, disk);
+  // A move counts as a rewrite even if Git paired identical blobs (Q5).
+  if (hasNul(stored) || hasNul(disk)) return { added: 0, removed: 0 };
+  return { added: countLines(disk), removed: countLines(stored) };
 }
 
 function globalExcludes(top) {
@@ -450,26 +417,8 @@ export function listChanges(dir, base) {
 
   const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
   const candidates = [...untracked, ...untrustedIgnored(top, baseSha)];
-  const filtered = filteredPaths(top, candidates);
-  const streams = compare(top, baseSha, candidates, filtered);
-
-  const entries = new Map();
-  const names = split0(streams.names);
-  for (let i = 0; i < names.length; i++) {
-    const code = names[i];
-    if (!code) continue;
-    const kind = code[0];
-    if (kind === 'R' || kind === 'C') {
-      const from = names[++i];
-      const to = names[++i];
-      entries.set(to, kind === 'R' ? { path: to, status: 'R', from } : { path: to, status: 'A' });
-    } else {
-      const path = names[++i];
-      entries.set(path, { path, status: kind === 'A' || kind === 'D' ? kind : 'M' });
-    }
-  }
-
-  const stats = split0(streams.stats);
+  const { entries, stats: numstat, remaining, raw } = compare(top, baseSha, candidates);
+  const stats = split0(numstat);
   const invalidStat = (reason) => new Error('checkChange: invalid git numstat', { cause: new Error(reason) });
   if (stats.pop() !== '') throw invalidStat('missing final NUL');
   for (let i = 0; i < stats.length; i++) {
@@ -501,25 +450,22 @@ export function listChanges(dir, base) {
     if (entry.added === undefined) throw invalidStat('missing statistics: ' + entry.path);
   }
 
-  const baseOf = baseReader(top, baseSha, filtered);
-  for (const path of streams.remaining) {
-    const entry = entries.get(path);
-    // A file left out of the batch can still replace a deleted path (D5).
-    if (entry?.status === 'D' && isFile(top, path)) Object.assign(entry, { status: 'M' }, rawCount(top, baseOf, { path, status: 'M' }));
-    if (entry) continue;
-    const buf = readDisk(top, path);
-    entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });
+  // Deletions have only the stored blob (G4).
+  for (const entry of entries.values()) {
+    if (entry.status === 'D' || !isFile(top, entry.path)) continue;
+    if (raw.has(entry.path) || raw.has(entry.from)) Object.assign(entry, rawCount(top, baseSha, entry));
   }
 
-  // Every changed path that a filter stores, in each state (Review F1, Q1, Q3). Deletions and the
-  // old names of moves too, since their base side may need the driver.
-  const seen = new Set(candidates);
-  const unchecked = [...entries.values()].flatMap((e) => [e.path, ...(e.from === undefined ? [] : [e.from])]).filter((p) => !seen.has(p));
-  filteredPaths(top, [...new Set(unchecked)], filtered);
-  const paired = pairFilteredMoves(top, entries, filtered, baseOf);
-  for (const entry of entries.values()) {
-    if (entry.status === 'D' || paired.has(entry.path) || !isFile(top, entry.path)) continue;
-    if (filtered.has(entry.path)) Object.assign(entry, rawCount(top, baseOf, entry));
+  for (const path of remaining) {
+    const entry = entries.get(path);
+    // A file left out of the batch can still replace a deleted path (D5).
+    if (entry?.status === 'D' && isFile(top, path)) {
+      entry.status = 'M';
+      Object.assign(entry, rawCount(top, baseSha, entry));
+    }
+    if (entry) continue;
+    const added = { path, status: 'A' };
+    entries.set(path, { ...added, ...rawCount(top, baseSha, added) });
   }
 
   const list = [...entries.values()];

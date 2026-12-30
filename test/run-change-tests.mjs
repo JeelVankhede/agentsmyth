@@ -1270,11 +1270,16 @@ await t('list-RI11-isolated-index', 'one private add and both diffs share scratc
   assert.deepEqual(add.paths, [dest, '']);
   assert.ok(add.args.includes('--literal-pathspecs'));
   assert.ok(add.index.startsWith(temp + sep) && add.objects.startsWith(temp + sep));
+  const privateCalls = calls.filter(c => c.index === add.index);
+  assert.equal(privateCalls.length, 4);
+  for (const call of privateCalls) {
+    assert.ok(call.args.includes('index.sparse=false'));
+    assert.equal(call.objects, add.objects);
+  }
+  assert.equal(calls.filter(c => c.args.includes('check-attr')).length, 1);
   for (const flag of ['--name-status', '--numstat']) {
-    const diffs = calls.filter(c => c.args.includes(flag));
+    const diffs = privateCalls.filter(c => c.args.includes(flag));
     assert.equal(diffs.length, 1);
-    assert.equal(diffs[0].index, add.index);
-    assert.equal(diffs[0].objects, add.objects);
   }
   return true;
 });
@@ -1359,6 +1364,33 @@ await t('list-F2-sparse', 'an untracked file outside the sparse cone is counted,
     || JSON.stringify(actual);
 });
 
+await t('list-G2-sparse-index', 'a sparse index preserves both additions and the real index bytes', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const inside of [false, true]) {
+    const { dir, base } = repo({ 'in/keep.txt': 'k\n', 'out/b.txt': 'b\n' });
+    git(dir, ['sparse-checkout', 'set', '--cone', 'in']);
+    git(dir, ['sparse-checkout', 'reapply', '--sparse-index']);
+    assert.equal(git(dir, ['config', 'index.sparse']).trim(), 'true');
+    remove(dir, 'in/keep.txt');
+    write(dir, 'out/n.txt', lines(4));
+    if (inside) write(dir, 'in/new.txt', lines(3));
+    const expected = [record('in/keep.txt', 'D', 0, 1), record('out/n.txt', 'A', 4, 0)];
+    if (inside) expected.splice(1, 0, record('in/new.txt', 'A', 3, 0));
+    const index = join(dir, '.git', 'index');
+    const before = readFileSync(index);
+    try {
+      const actual = [...listChanges(dir, base)];
+      if (!isDeepStrictEqual(actual, expected)) failures.push({ inside, actual });
+    } catch (err) {
+      failures.push({ inside, error: err.cause?.message ?? err.message });
+    } finally {
+      assert.deepEqual(readFileSync(index), before);
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
 async function nestedRepo(commit, deletion) {
   const { listChanges } = await mod();
   const { dir, base } = repo({ old: 'old\n' });
@@ -1439,7 +1471,40 @@ await t('list-F3-control-path', 'a repo path with control characters, quotes and
   return !failures.length || JSON.stringify(failures);
 }, specialNames);
 
-// ── WP-R31m v2 Q3: moves of files a pointer-style filter stores ────────────
+async function encodingRewrite(pass) {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = repo({ 'f.txt': lines(50) });
+    const driver = pass ? 'filter=pass ' : '';
+    write(dir, '.git/info/attributes', `f.txt ${driver}working-tree-encoding=UTF-16LE\n`);
+    // Git needs an even byte count to interpret the ASCII rewrite as UTF-16LE.
+    write(dir, 'f.txt', lines(1800, 'new').replace('new 1\n', 'new 01\n'));
+    stage(dir, state);
+    const actual = [...listChanges(dir, base)];
+    const findings = await check(dir, base, ['f.txt']);
+    if (!isDeepStrictEqual(actual, [record('f.txt', 'M', 1800, 50)]) ||
+        expectSet(findings, ['too-big']) !== true || findings[0].lines !== 1850) {
+      failures.push({ state, actual, findings });
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+}
+
+await t('list-G1-encoding-filter', 'global pass-through and UTF-16LE still count 1850 raw lines', async () => {
+  const { dir } = repo();
+  process.env.GIT_CONFIG_GLOBAL = join(home, 'pass-config');
+  try {
+    for (const key of ['clean', 'smudge']) git(dir, ['config', '--global', 'filter.pass.' + key, 'cat']);
+    return await encodingRewrite(true);
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+  }
+});
+
+await t('size-G5-encoding-only', 'UTF-16LE alone still counts 1850 raw lines', () => encodingRewrite(false));
+
+// ── WP-R31m v2 Q5: count stored blobs against disk bytes ────────────────────
 
 // A Git LFS stand-in. clean stores the content by hash and keeps a three-line pointer; smudge turns
 // the pointer back into the content; print is a hostile smudge that copies a given file. Each run
@@ -1463,31 +1528,48 @@ if (mode === 'clean') {
 const shellQuote = (p) => `"${p.replace(/\\/g, '/')}"`;
 const pointerCommand = (...args) => [process.execPath, pointerFilter, ...args].map(shellQuote).join(' ');
 
-// A repo whose committed a.big (900 lines) is stored as a pointer. `scope: 'global'` puts the
+// A repo whose committed file (900 lines) is stored as a pointer. `scope: 'global'` puts the
 // driver in the person's own (global) config, as `git lfs install` does; 'local' puts it in the
 // copy's .git/config. `smudge` replaces the smudge command.
-async function withPointer({ scope = 'global', smudge } = {}, body) {
-  const store = realpathSync(mkdtempSync(join(home, 'pointer-store-')));
-  const globalConfig = join(store, 'gitconfig');
+async function withPointer({ scope = 'global', smudge, inGit = false } = {}, body) {
+  const globalConfig = join(mkdtempSync(join(home, 'pointer-')), 'gitconfig');
   writeFileSync(globalConfig, '');
   const saved = process.env.GIT_CONFIG_GLOBAL;
   process.env.GIT_CONFIG_GLOBAL = globalConfig;
   try {
-    const { dir } = repo({ '.gitattributes': '*.big filter=ptr\n' });
+    const path = inGit ? 'a.dat' : 'a.big';
+    const { dir } = repo({ '.gitattributes': inGit ? '*.dat filter=ptr\n' : '*.big filter=ptr\n' });
+    const store = inGit ? join(dir, '.git', 'ptr') : dirname(globalConfig);
+    if (inGit) mkdirSync(store);
     const where = scope === 'global' ? ['--global'] : [];
     git(dir, ['config', ...where, 'filter.ptr.clean', pointerCommand('clean', store)]);
     git(dir, ['config', ...where, 'filter.ptr.smudge', smudge?.(dir) ?? pointerCommand('smudge', store)]);
-    write(dir, 'a.big', lines(900));
+    write(dir, path, lines(900));
     commitAll(dir, 'pointer');
-    assert.match(git(dir, ['cat-file', 'blob', 'HEAD:a.big']), /^version ptr\noid [0-9a-f]{64}\nsize 7992\n$/);
+    const pointer = git(dir, ['cat-file', 'blob', 'HEAD:' + path]);
+    assert.match(pointer, /^version ptr\noid [0-9a-f]{64}\nsize 7992\n$/);
     const base = git(dir, ['rev-parse', 'HEAD']).trim();
     rmSync(join(store, 'ran'), { force: true });
     const ran = () => (existsSync(join(store, 'ran')) ? readFileSync(join(store, 'ran'), 'utf8').split('\n').filter(Boolean) : []);
-    return await body({ dir, base, ran });
+    return await body({ dir, base, ran, store, oid: pointer.split('\n')[1].slice(4) });
   } finally {
     process.env.GIT_CONFIG_GLOBAL = saved;
   }
 }
+
+await t('size-G3-pointer-store', 'S2: replacing a stored object cannot mask a rewrite', async () => {
+  const { listChanges } = await mod();
+  return withPointer({ inGit: true }, async ({ dir, base, store, oid, ran }) => {
+    const rewrite = lines(1800, 'new');
+    write(dir, 'a.dat', rewrite);
+    write(store, oid, rewrite);
+    const actual = [...listChanges(dir, base)];
+    const findings = await check(dir, base, ['a.dat']);
+    return (isDeepStrictEqual(actual, [record('a.dat', 'M', 1800, 3)]) &&
+      expectSet(findings, ['too-big']) === true && findings[0].lines === 1803 && !ran().includes('smudge'))
+      || JSON.stringify({ actual, findings, ran: ran() });
+  });
+});
 
 function movePointer(dir, state, content) {
   if (state === 'unstaged') {
@@ -1502,38 +1584,59 @@ function movePointer(dir, state, content) {
 
 const edited = lines(900).replace('line 5\n', 'LINE 5\n') + 'extra\n';
 
-async function pointerStates(change, expected) {
+async function pointerStates(change, expected, size) {
   const { listChanges } = await mod();
   const failures = [];
   for (const state of states) {
-    await withPointer({}, ({ dir, base }) => {
+    await withPointer({}, async ({ dir, base }) => {
       change(dir, state);
       const actual = [...listChanges(dir, base)];
-      if (!isDeepStrictEqual(actual, expected)) failures.push({ state, actual });
+      const findings = await check(dir, base, ['a.big', 'b.big']);
+      if (!isDeepStrictEqual(actual, expected(state)) || expectSet(findings, ['too-big']) !== true ||
+          findings[0].lines !== size) failures.push({ state, actual, findings });
     });
   }
   return !failures.length || JSON.stringify(failures);
 }
 
-await t('list-Q3-pointer-move', 'an unchanged move of a pointer-stored file counts 0 lines, in every state (A1)', () =>
-  pointerStates((dir, state) => movePointer(dir, state, lines(900)), [record('b.big', 'R', 0, 0, 'a.big')]));
+await t('list-Q3-pointer-move', 'a pure pointer move counts 903 lines in every state (Q5)', () =>
+  pointerStates((dir, state) => movePointer(dir, state, lines(900)), state => state === 'unstaged'
+    ? [record('a.big', 'D', 0, 3), record('b.big', 'A', 900, 0)]
+    : [record('b.big', 'R', 900, 3, 'a.big')], 903));
 
-await t('list-Q3-pointer-edited-move', 'an edited move of a pointer-stored file counts its edited lines, in every state', () =>
-  pointerStates((dir, state) => movePointer(dir, state, edited), [record('b.big', 'R', 2, 1, 'a.big')]));
+await t('list-Q3-pointer-edited-move', 'an edited pointer move counts 904 lines in every state (Q5)', () =>
+  pointerStates((dir, state) => movePointer(dir, state, edited),
+    () => [record('a.big', 'D', 0, 3), record('b.big', 'A', 901, 0)], 904));
 
-await t('list-Q3-pointer-edit', 'an edit of a pointer-stored file in place counts its edited lines, in every state', () =>
-  pointerStates((dir, state) => { write(dir, 'a.big', edited); stage(dir, state); }, [record('a.big', 'M', 2, 1)]));
+await t('list-Q3-pointer-edit', 'an in-place edit counts the disk file against the stored pointer (Q5)', () =>
+  pointerStates((dir, state) => { write(dir, 'a.big', edited); stage(dir, state); },
+    () => [record('a.big', 'M', 901, 3)], 904));
 
-await t('list-Q3-filter-runs', 'an unstaged pointer move runs the trusted smudge once, on the base, and never the clean', async () => {
+await t('list-Q3-filter-runs', 'an unstaged pointer move runs neither smudge nor clean (Q5)', async () => {
   const { listChanges } = await mod();
   return withPointer({}, ({ dir, base, ran }) => {
     movePointer(dir, 'unstaged', lines(900));
     listChanges(dir, base);
-    return isDeepStrictEqual(ran(), ['smudge']) || JSON.stringify(ran());
+    return !ran().length || JSON.stringify(ran());
   });
 });
 
-await t('size-Q3-local-smudge', 'a smudge set in the copy\'s own config is not trusted to supply the base', async () => {
+await t('size-Q5-raw-move', 'even identical stored bytes count as a rewrite, with binary content still zero', async () => {
+  const { listChanges } = await mod();
+  for (const state of states) {
+    const { dir, base } = repo({ 'a.big': lines(900), 'bin.big': 'a\0b' });
+    write(dir, '.git/info/attributes', '*.big filter=pass\n');
+    git(dir, ['config', 'filter.pass.clean', 'cat']);
+    write(dir, 'bin.big', 'c\0d');
+    movePointer(dir, state, lines(900));
+    const actual = [...listChanges(dir, base)];
+    assert.deepEqual(actual.find(e => e.path === 'bin.big'), record('bin.big', 'M', 0, 0));
+    expectSize(await check(dir, base, ['*.big']), 1800);
+  }
+  return true;
+});
+
+await t('size-Q3-local-smudge', 'a local smudge cannot supply the base', async () => {
   const failures = [];
   for (const change of ['move', 'edit']) {
     const path = change === 'move' ? 'b.big' : 'a.big';

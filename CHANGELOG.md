@@ -28,12 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `override.CORE-REVIEW-001.fail_lines` (800 by default). Files in `paths.generated_outputs` are
   allowed while building and not counted. A file hidden by an ignore rule added during the package,
   or by `.git/info/exclude`, still counts.
-  - Text files stored through a filter (for example Git LFS) now count at their real line count.
-  - A filtered file's base is read through the filter's smudge when every smudge and process
-    setting of that driver is in the person's global or system config, as `git lfs install` writes
-    them. An unchanged move of a Git LFS file then counts 0 lines, and an edit or edited move counts
-    its edited lines. A driver set in the repository's own config is not trusted, so its files count
-    against the stored bytes.
+  - For files with `filter` (including Git LFS) or `working-tree-encoding`, the size check compares
+    the stored blob with the bytes on disk without running a filter to read the base. A move counts
+    as a rewrite, even when the file is unchanged. Other moves count only their edits. Binary files
+    still count zero lines. A deletion counts the stored blob, which may be a short pointer.
 
 ### Changed
 
