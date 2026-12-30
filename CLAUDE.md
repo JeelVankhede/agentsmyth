@@ -140,3 +140,9 @@ Everything hinges on a three-world split. Get this wrong and you will edit the w
 - [ ] Adapters still in sync if a gate changed.
 - [ ] No new runtime dependency introduced.
 - [ ] Standard/Complex work has its artifact chain under `workflow/artifacts/`.
+
+<!-- house-rules:start -->
+## Coding standards
+
+This repo follows the house-rules registry (MCP server `house-rules`). Call its `get_context` tool before planning or writing code, follow the pattern it returns, and cite standard IDs in your summary. Call `check_change` before finishing.
+<!-- house-rules:end -->

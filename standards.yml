@@ -1,0 +1,14 @@
+# Which house-rules standards this repo follows.
+packs: [cli, core-code, core-process, core-security, core-tests]
+# warn: report problems, never block. block: the Stop hook stops the agent from finishing over a hard limit.
+# Start in warn mode; switch to block once the checks have been quiet on real work for a while.
+mode: warn
+# What the diff is measured against. auto: the nearest of main, master, dev, develop and similar,
+# local or on origin. Or name a branch, for example origin/dev.
+# 2.0.0 work branches start at release/2.0.0 and their PRs target it. Set back to auto after 2.0.0 ships.
+base: origin/release/2.0.0
+override:
+  # PR review budget for this repo (defaults 20 files / 400 lines warn, 30 / 800 fail).
+  CORE-REVIEW-001:
+    { warn_files: 25, warn_lines: 1500, fail_files: 35, fail_lines: 3000 }
+waive: {}
