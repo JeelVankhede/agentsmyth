@@ -5,10 +5,10 @@
 // started from, the files on disk, repo-profile.yaml, standards.yml and the plan's `files`.
 import { spawnSync } from 'node:child_process';
 import {
-  existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { commandEnv } from './command.mjs';
 import { resolveRoots } from './config.mjs';
 import { parseYaml } from './yaml.mjs';
@@ -142,8 +142,11 @@ function gitEnv() {
   return commandEnv(process.env, {});
 }
 
-function git(cwd, args, { input, allowFail = false } = {}) {
-  const r = spawnSync('git', args, { cwd, env: gitEnv(), input, maxBuffer: MAX_BUFFER });
+function git(cwd, args, { input, allowFail = false, env = gitEnv() } = {}) {
+  // Even a read can refresh the live index or run a configured filesystem monitor.
+  const safe = ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.splitIndex=false'];
+  const r = spawnSync('git', [...safe, ...args], { cwd, env, input, maxBuffer: MAX_BUFFER });
   if (r.error) throw new Error(`checkChange: git could not start: ${r.error.message}`);
   if (r.status !== 0 && !allowFail) throw new Error(`checkChange: git ${args[0]} failed: ${String(r.stderr).trim()}`);
   return r;
@@ -153,6 +156,58 @@ function git(cwd, args, { input, allowFail = false } = {}) {
 // diff algorithm (others count different lines), submodules always seen, and renames found the same
 // way whatever the person's config says (brief RI1).
 const DIFF = ['-c', 'diff.renames=true', 'diff', '-z', '--no-color', '--no-ext-diff', '--no-textconv', '--diff-algorithm=myers', '--ignore-submodules=none', '-M'];
+
+// Intent-to-add writes both an index and an empty blob. Keep both private, even for
+// a linked worktree where the index and object store live in different directories.
+function compareWithAdditions(top, base, paths) {
+  const locate = key => git(top, ['rev-parse', '--path-format=absolute', '--git-path', key])
+    .stdout.toString('utf8').replace(/\n$/, '');
+  const parent = realpathSync(tmpdir());
+  const rel = relative(top, parent);
+  if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+    throw new Error('temporary directory is inside the checked worktree');
+  }
+  const scratch = mkdtempSync(join(parent, 'agentsmyth-change-'));
+  try {
+    const index = join(scratch, 'index');
+    const objects = join(scratch, 'objects');
+    copyFileSync(locate('index'), index);
+    mkdirSync(objects);
+    const env = {
+      ...gitEnv(),
+      GIT_INDEX_FILE: index,
+      GIT_OBJECT_DIRECTORY: objects,
+      // Git accepts a quoted alternate, including paths containing the list separator.
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(locate('objects')),
+    };
+    git(top, ['--literal-pathspecs', 'add', '-N', '-f',
+      '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: paths.join('\0') + '\0' });
+    return diffStreams(top, base, env);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function diffStreams(top, base, env) {
+  const diff = flag => git(top, [...DIFF, flag, base, '--'], { env }).stdout;
+  return { names: diff('--name-status'), stats: diff('--numstat') };
+}
+
+function compare(top, base, candidates) {
+  try {
+    // Look for sources before pairing. Even a staged rename may have another,
+    // better destination among the eligible files on disk.
+    if (candidates.length) {
+      const deleted = git(top, [...DIFF, '--no-renames', '--diff-filter=D', '--name-only', base, '--']);
+      // The batch covers every candidate, even an identical restoration that
+      // appears in neither stream. Only unexamined paths need a disk count.
+      if (deleted.stdout.length) return { ...compareWithAdditions(top, base, candidates), remaining: [] };
+    }
+    return { ...diffStreams(top, base), remaining: candidates };
+  } catch (cause) {
+    throw new Error(`checkChange: Git comparison failed: ${cause.message}`, { cause });
+  }
+}
 
 const hasNul = (buf) => buf.subarray(0, BINARY_PROBE).includes(0);
 
@@ -283,8 +338,12 @@ export function listChanges(dir, base) {
   if (sha.status !== 0) throw new Error(`checkChange: base "${base}" is not a commit in ${top}`);
   const baseSha = sha.stdout.toString('utf8').trim();
 
+  const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
+  const candidates = [...untracked, ...untrustedIgnored(top, baseSha)];
+  const streams = compare(top, baseSha, candidates);
+
   const entries = new Map();
-  const names = split0(git(top, [...DIFF, '--name-status', baseSha]).stdout);
+  const names = split0(streams.names);
   for (let i = 0; i < names.length; i++) {
     const code = names[i];
     if (!code) continue;
@@ -299,7 +358,7 @@ export function listChanges(dir, base) {
     }
   }
 
-  const stats = split0(git(top, [...DIFF, '--numstat', baseSha]).stdout);
+  const stats = split0(streams.stats);
   const invalidStat = (reason) => new Error('checkChange: invalid git numstat', { cause: new Error(reason) });
   if (stats.pop() !== '') throw invalidStat('missing final NUL');
   for (let i = 0; i < stats.length; i++) {
@@ -331,8 +390,7 @@ export function listChanges(dir, base) {
     if (entry.added === undefined) throw invalidStat('missing statistics: ' + entry.path);
   }
 
-  const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
-  for (const path of [...untracked, ...untrustedIgnored(top, baseSha)]) {
+  for (const path of streams.remaining) {
     if (entries.has(path)) continue;
     const buf = readDisk(top, path);
     entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });

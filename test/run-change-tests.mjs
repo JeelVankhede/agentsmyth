@@ -1080,6 +1080,19 @@ await t('list-D4-unstaged-move', 'Git pairs pure and edited moves but keeps rewr
     assert.deepEqual(pair, record('new', 'R', 0, 0, pair.from), JSON.stringify(pair));
     assert.deepEqual(deletion, record(pair.from === 'old' ? 'twin' : 'old', 'D', 0, 501), JSON.stringify(deletion));
   }
+  // The index already offers a similar destination. Give Git the recovered
+  // exact match too, alongside an ordinary addition and a trusted exclusion.
+  const { dir, base } = repo({ old: lines(501), '.gitignore': 'excluded\n' });
+  git(dir, ['rm', '-q', 'old']);
+  write(dir, 'similar', lines(500));
+  git(dir, ['add', 'similar']);
+  write(dir, '.git/info/exclude', 'exact\n');
+  write(dir, 'exact', lines(501));
+  write(dir, 'extra', 'a\nb\nc');
+  write(dir, 'excluded', lines(501));
+  assert.deepEqual([...listChanges(dir, base)], [
+    record('exact', 'R', 0, 0, 'old'), record('extra', 'A', 3, 0), record('similar', 'A', 500, 0),
+  ]);
   return !failures.length || JSON.stringify(failures);
 });
 
@@ -1124,6 +1137,12 @@ await t('list-D5-recreated-path', 'replacement, restoration and extension count 
       const { dir, base } = recreate(state, before, after, ignored);
       const changes = listChanges(dir, base);
       if (!isDeepStrictEqual([...changes], expected)) failures.push([state, ignored, changes]);
+      if (before === after) {
+        assert.deepEqual(brief(await check(dir, base, ['old'])), ['nothing-changed']);
+        write(dir, 'empty', '');
+        write(dir, 'other', 'one\ntwo');
+        assert.deepEqual([...listChanges(dir, base)], [record('empty', 'A', 0, 0), record('other', 'A', 2, 0)]);
+      }
     }
   }
   return !failures.length || JSON.stringify(failures);
@@ -1168,6 +1187,9 @@ function isolationFixture(fail) {
   const locate = key => git(dir, ['rev-parse', '--path-format=absolute', '--git-path', key]).trim();
   const index = locate('index');
   const objects = locate('objects');
+  const shared = git(dir, ['rev-parse', '--shared-index-path']).trim();
+  assert.ok(shared, 'fixture requires a split index');
+  git(dir, ['config', 'core.fsmonitor', join(main.dir, hook)]);
   const snapshot = () => {
     const tree = root => readdirSync(root, { recursive: true }).sort().map(name => {
       const file = join(root, name);
@@ -1176,7 +1198,8 @@ function isolationFixture(fail) {
     });
     return {
       worktree: tree(dir), objects: tree(objects), index: readFileSync(index),
-      config: readFileSync(locate('config')), cached: git(dir, ['diff', '--cached', '--raw', '-z']),
+      shared: tree(dirname(index)), hooks: tree(join(main.dir, 'hooks')),
+      config: readFileSync(locate('config')), cached: git(dir, ['-c', 'core.fsmonitor=false', 'diff', '--cached', '--raw', '-z']),
       marker: existsSync(marker),
     };
   };
@@ -1186,15 +1209,23 @@ function isolationFixture(fail) {
     let wrote = false;
     let injected = false;
     Object.assign(process.env, { TMPDIR: input.temp, TEMP: input.temp, TMP: input.temp });
+    for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) {
+      process.env[key] = path.join(input.temp, 'foreign');
+    }
     git.spawnSync = (cmd, args, options) => {
       const { GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: objects } = options.env;
       calls.push({ args, index, objects, paths: String(options.input ?? '').split('\0') });
       if (input.fail && wrote && args.includes('--numstat')) {
-        injected = true;
-        return { status: 128, stderr: Buffer.from('injected numstat failure') };
+        const failed = run(cmd, args.map(arg => arg === input.base ? 'missing-commit' : arg), options);
+        injected = failed.status === 128;
+        return failed;
       }
       const result = run(cmd, args, options);
-      if (args.includes('add') && index && result.status === 0) wrote = true;
+      if (args.includes('add') && index && result.status === 0) {
+        assert.ok(index.startsWith(input.temp + path.sep) && objects.startsWith(input.temp + path.sep));
+        assert.notDeepEqual(fs.readFileSync(index), fs.readFileSync(input.index));
+        wrote = true;
+      }
       return result;
     };
     syncBuiltinESMExports();
@@ -1207,7 +1238,7 @@ function isolationFixture(fail) {
     }
     assert.deepEqual(fs.readdirSync(input.temp), []);
     console.log(JSON.stringify({ calls, changes, error, wrote, injected }));
-  }, { dir, base: main.base, temp, fail });
+  }, { dir, base: main.base, temp, fail, index });
   assert.deepEqual(snapshot(), before);
   assert.equal(existsSync(marker), false);
   return { ...result, temp, dest };
