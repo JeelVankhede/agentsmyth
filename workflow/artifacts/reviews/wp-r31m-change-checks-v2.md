@@ -92,7 +92,9 @@ Five found. Three need Build changes before Test (G1, G2, G3). G4 and G5 are sma
 - downstream — Build: fix G1 and G2, then G3 once Q5 is answered. Fix G4 and G5 or record them as open items. Add the named checks, red first, then green.
 - downstream — Test: rerun every suite and S1, S2, S6, S7 and `sparse.mjs`.
 
-## Findings (round 1)
+## Findings
+
+Round 1 findings (F1–F5) follow. Round 2's findings (G1–G5) are under "## Round 2" above.
 
 Five found. Three need Build changes before Test (F1, F2, F5). Two are smaller (F3, F4). Nothing is resolved yet and no waiver is requested.
 
