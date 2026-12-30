@@ -2,7 +2,7 @@
 slug: wp-r31m-change-checks
 version: 2
 artifact: task
-status: ready-for-next-phase
+status: blocked
 created: 2026-12-30
 updated: 2026-12-30
 manifest_ids: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, RI1, RI2, RI3, RI4, RI5, RI6, RI7, RI8, RI9, RI10, RI11]
@@ -11,9 +11,9 @@ upstream:
   - workflow/artifacts/plans/wp-r31m-change-checks-v2.md
 orchestration:
   phase: build
-  status: ready-for-next-phase
+  status: blocked
   next_phase: review
-  blockers: []
+  blockers: [Q2]
   user_checkpoint: none
 skill_trigger_log:
   - skill: domain.interface-contract-designer
@@ -28,7 +28,7 @@ skill_trigger_log:
 
 ## Active Phase
 
-- Phase: Phase 10 complete. Build is ready for Review.
+- Phase: Phase 10 complete. Part C (Review fixes F1 to F5) is implemented, and every suite except `npm run validate` passes. Validate is blocked on Q2.
 - Manifest IDs: R5, R9, R11, R12, RI9
 - Exit gate: All repo checks pass, CI and documentation references remain, size and per-check evidence recorded.
 
@@ -81,12 +81,18 @@ skill_trigger_log:
 
 ## Changed Files
 
-| Path | Change | IDs in Plan Phases Overview |
+IDs follow the plan's Repo Impact Map, as the Review's F5 lists them. Part C rows come last. The rows use a table, not `- path` lines: `check-scope-fence.mjs:193–199` reads `- path` lines against the first plan for the slug (v1). In that format, this task and `bin/lib/config.mjs` fail Phase 10 of the v1 plan.
+
+| IDs | Path | Change |
 |---|---|---|
-| workflow/artifacts/tasks/wp-r31m-change-checks-v2.md | Evidence | Phase 1 and Phase 10 |
-| test/run-change-tests.mjs | Regression checks | Phases 1–9 |
-| bin/lib/config.mjs | Git root lookup | Phase 2 |
-| bin/lib/change.mjs | Rules, statistics, ignores, matching and private comparison for moves and replacements | Phases 3–9 |
+| R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md | Evidence for Phases 1 to 10 |
+| R10, R13, R14, R15, R16, R17, R18, R19, RI11 | test/run-change-tests.mjs | Regression checks for Phases 1 to 9 |
+| R13, RI4, RI6 | bin/lib/config.mjs | Git root lookup, Phase 2 |
+| R14, R15, R16, R17, R18, R19, RI1, RI2, RI3, RI7, RI8, RI10, RI11 | bin/lib/change.mjs | Rules, statistics, ignores, matching and the private comparison for moves and replacements, Phases 3 to 9 |
+| R1, R2, R8, R16, R17, RI1, RI3, RI7, RI11 | bin/lib/change.mjs (Part C) | Raw counts for filtered files (F1, Q1). The add gets `--sparse` and `--ignore-errors`, and folders and refused names are counted from disk (F2). Temp folder fallback and a C-quoted alternate (F3). `-l1000` (F4) |
+| R10, R1, R8, R16, R17, RI1, RI7, RI11 | test/run-change-tests.mjs (Part C) | `size-F1-*`, `list-F1-*`, `list-F2-*`, `list-F3-*` and the rename limit in `list-hostile-config` |
+| RI9 | CHANGELOG.md (Part C) | The Q1 consequence under the WP-R31m entry |
+| R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md (Part C) | The Part C record and these IDs |
 
 ## Implementation Log
 
@@ -257,7 +263,8 @@ none
 
 ## Blockers
 
-None. No open questions or waivers.
+- Parts A and B: none.
+- Part C: Q2 (below). `npm run validate` exits 1 with 8 issues against the v1 review, and no change inside this phase's touches can clear them. No waivers.
 
 ## Phase Completion Log
 
@@ -282,3 +289,126 @@ None. No open questions or waivers.
 - rule-D4-move-findings — the same total adds too-big to both omission cases.
 - list-D5-recreated-path — the staged deletion masks the disk replacement, restoration and extensions.
 - size-D5-replacement — the unstaged replacement misses too-big at 802 over 800.
+
+## Part C — review fixes
+
+Entry 2026-12-30. Branch feat/wp-r31m-v2-fixes at f7a9904, `git status --short --branch` clean. `node bin/cli.mjs check --phase build --slug wp-r31m-change-checks` exit 0, `check-council-record: ok`. The Review (`workflow/artifacts/reviews/wp-r31m-change-checks-v2.md`) returned hold with F1, F2 and F5 as blockers. This part fixes F1 to F5. None is deferred.
+
+### Review Q1 decision
+
+## Review Q1 answer (WP-R31m v2)
+
+- Decision: option (b). Recount every changed path that carries a `filter` attribute from its raw bytes
+  (one `git check-attr -z --stdin filter` call over the changed paths, then the existing `recount` /
+  `countLines`), in the untracked, staged and committed states. Binary content (`hasNul`) still counts 0,
+  exactly as the existing binary rule does.
+- Recorded as: decided by the orchestrator (Claude Code) on 2026-12-30 under the standing delegation for
+  this release's checkpoint decisions.
+- Consequence to record in CHANGELOG: text files stored through a filter (for example Git LFS) now count at
+  their real line count.
+
+### Scope
+
+- Touches: `bin/lib/change.mjs`, `test/run-change-tests.mjs`, this task, `workflow/artifacts/open-items.yaml`, `CHANGELOG.md`. The review artifact is not edited.
+- Order for each finding: add the named checks, run them red against the f7a9904 library, fix, run them green.
+- F1 and Q1(b): one `git check-attr -z --stdin filter` call. Every changed path with a filter is counted again from raw bytes, in the unstaged, staged and committed states.
+- F2: `--sparse` and `--ignore-errors` on the private add. Folder entries stay out of the batch. The private index is listed afterwards, and any candidate missing from it is counted from disk.
+- F3: a fixed system temp folder when `tmpdir()` is inside the worktree. C-style octal quoting for the alternate object path.
+- F4: a fixed rename limit in `DIFF`. Choose it by trial.
+- F5: `— IDs:` tags on every Changed Files entry, using the Review's mapping.
+- The open filter-command item: an open item, unless the F1 fix stops the filter from running.
+
+### Planned Changed Files
+
+- `bin/lib/change.mjs` — F1 to F4 — IDs: R1, R2, R8, R16, R17, RI1, RI3, RI7, RI11
+- `test/run-change-tests.mjs` — new F1 to F4 checks — IDs: R10, R1, R8, R16, R17, RI1, RI11
+- this task — Part C record and F5 tags — IDs: R11
+- `workflow/artifacts/open-items.yaml` and `CHANGELOG.md` — open item if needed, Q1 consequence — IDs: RI9
+
+### Implementation (Part C)
+
+- F1 and Q1(b). `filteredPaths` makes one `git check-attr -z --stdin filter` call over the candidates before the comparison. A second call covers changed files on disk that were not candidates. A path counts as filtered when its `filter` value names a driver, which means anything except `unspecified`, `unset` and `set` (Git only runs a driver it can name). Each filtered regular file that is not a deletion is counted from disk through `rawCount`: `countLines` for `A` (0 with a NUL), and `recount(readBase(from ?? path), readDisk(path))` for `M` and `R`. Deletions keep Git's count, because the stored base blob is the only copy of the base.
+- Filtered candidates also stay out of the private batch, so Git never runs a configured filter on a file that was never tracked. `list-F1-filter-command` shows this with and without a deletion. That removes the need for the open item the Review's Residual Risk names, so none was added. Filters still run on tracked, modified files, as they did in v1. A candidate left out of the batch can still replace a deleted path (D5), so a `D` entry whose path is a file on disk becomes `M` with a raw recount (`list-F1-filter-recreated`).
+- F2. The private add gets `--sparse` and `--ignore-errors`. Exit 0 or 1 is accepted, and any other exit throws. After the add, `ls-files -z` lists the private index. Candidates missing from it (folder entries ending `/`, which never enter the batch, and names Git refuses) go to `remaining` and are counted from disk, as on the ordinary path. Trial: with `--ignore-errors`, `git add -N` of `GIT~1/f.txt`, `.git./x`, `ok.txt` and `a\nb` exits 1, names the two refused paths, and indexes the other two. Without it, it exits 128 and indexes nothing.
+- F3. `scratchParent(top)` returns `tmpdir()`, or the fixed system folder (`/tmp`, or `%SystemRoot%\Temp` on Windows) when `tmpdir()` is inside the worktree. It throws only if both are inside. `recount` uses it too, so no scratch file is ever written into the worktree. The alternate object path is C-quoted (`cQuote`): `\`, `"` and control bytes become escapes, octal for the control bytes. Everything else stays raw.
+- F4. `DIFF` ends in `-l1000`. Trial (`$TMPDIR/r31mc/trial2.mjs`), with `diff.renameLimit=1` and N edited moves under distinct base names: `-l0`, `-l1000` and `-l2000` all paired every move at N = 2, 900 and 1,100 under `-l0`. At N = 1,100, `-l1000` gave 0 R, 1,100 A and 1,100 D in 38 ms, against 277 ms for `-l0`. At N = 2,000: `-l0` 687 ms, `-l1000` 70 ms. Why `-l1000`: it is Git's own default, the person's setting no longer matters, and the cost stays bounded. `-l0`'s cost grows with sources times destinations. Below the bound both give the same result. Above it a change has more than 1,000 edited moves, each worth at least +1 −1, which already exceeds the default limit of 800.
+- Call cost (`$TMPDIR/r31mc/trial3.mjs`, same disk states for the f7a9904 library and this one): one modified and one untracked file went from 7 to 9 Git calls. Adding a deletion went from 10 to 13. Results were identical.
+- Q1(b) side effect, same trial. A filter that stores one hash line, as Git LFS does, with a 900-line file moved and unchanged. f7a9904: `R a.big>b.big +0-0` staged and unstaged. Now: `R +900-1` staged, and `D a.big -1` plus `A b.big +900` unstaged. Both total 901. See Q3.
+- `test/run-change-tests.mjs`: `repo()` takes an optional parent folder for `list-F3-control-path`. Everything else is new checks, plus the F4 block in `list-hostile-config`.
+
+### Regression Evidence (Part C)
+
+Red: `npm run change:test` from the repo root, with the Part C runner and the f7a9904 library. `git diff --quiet f7a9904 -- bin` confirmed the library was unchanged. Exit 1, `98/110 change checks passed`, `12 check(s) failed`. Every failure is an assertion or a thrown `Git comparison failed` from `listChanges`. None is an import failure. Green: the same command after the fix, exit 0, `110/110 change checks passed`, no skips on macOS. Output: `$TMPDIR/r31mc/red.out`, `$TMPDIR/r31mc/final-change:test.out`.
+
+| Check | Expected | Observed on f7a9904 (exit 1) and reason | After the fix (exit 0) |
+|---|---|---|---|
+| size-F1-filter-untracked | `A new.big +900` and too-big at 900 without a deletion; plus `D keep -1` and 901 with one | FAIL, with a deletion `A new.big +1`. The private diff counted cleaned content. Without a deletion it passed (ordinary path, raw count) | PASS |
+| size-F1-filter-staged | Same, staged (`.git/info/attributes` and `.git/config`) | FAIL in both cases, `A new.big +1`. The index blob is cleaned | PASS |
+| size-F1-filter-committed | Same, committed, with the filter in a starting `.gitattributes` | FAIL in both cases, `A new.big +1` | PASS |
+| list-F1-filter-command | A marker filter never runs during `listChanges`, with or without a deletion | FAIL, `filter ran with deletion=true` | PASS |
+| list-F1-filter-recreated | `git rm --cached` of a filtered file, then 900 lines on disk: `M old.big +899 -0` | FAIL, `[]`. The cleaned content matched the base, so nothing was listed | PASS |
+| list-F2-sparse | v1: `D in/keep.txt -1`, `A in/new.txt +3`, `A out/new.txt +10` | FAIL, throws `...matched paths that exist outside of your sparse-checkout definition` | PASS |
+| list-F2-nested-no-commit | v1: `A nested/ +0 -0`, `D old -1` | FAIL, throws `'nested/' does not have a commit checked out` | PASS |
+| list-F2-nested-commit | v1: `A nested/ +0 -0`, with and without a deletion | FAIL, `A nested +1` with a deletion | PASS |
+| list-F2-refused-name | v1: `A .git./f.txt +4`, `A GIT~1/f.txt +4`, `A ok.txt +1`, `D old -1` | FAIL, throws `invalid path '.git./f.txt'` | PASS (skipped on Windows) |
+| list-F3-temp-inside | `TMPDIR`, `TEMP` and `TMP` set to an ignored `.tmp/` in the worktree: `A new +1`, `D old -1`, and `.tmp/` left empty | FAIL, throws `temporary directory is inside the checked worktree` | PASS |
+| list-F3-control-path | The repo under `ctl\u0001x`, `nl\nx` and `q"\x`: `A new +1`, `D old -1` | FAIL for `ctl\u0001x` only (`unable to normalize alternate object path`). The other two passed, because JSON and C share those escapes | PASS (skipped on Windows) |
+| list-hostile-config (extended) | With `diff.renameLimit=1`, two edited moves are `R +1 -1` both unstaged and staged | FAIL, `A +50` and `D -50` for each move in both states | PASS |
+
+The not-tested branch: `scratchParent` throwing when the fallback is also inside the worktree. That needs a repo whose root contains `/tmp`, and this session may not write outside the worktree and `$TMPDIR`. The 98 checks that already existed are the before/after comparison for the changed batch boundary. All of them passed before and after the fix.
+
+### Command Results (Part C)
+
+| Command | Area | Outcome | Notes |
+|---|---|---|---|
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Part C entry | pass (0) | check-council-record: ok |
+| node $TMPDIR/r31mc/trial1.mjs | scratch, F2 and F1 flags | pass (0) | `--ignore-errors` exit 1 with two refused names. `check-attr` reported `n.big filter cut` |
+| node $TMPDIR/r31mc/trial2.mjs 2, 900, 1100, 2000 | scratch, F4 limit | pass (0) | 2000 -l1000 70ms R 0 A 2000 D 2000 |
+| npm run change:test | Part C red, f7a9904 library | fail (1) | 98/110 change checks passed, 12 check(s) failed |
+| npm run change:test | Part C first green | pass (0) | 110/110 change checks passed |
+| node $TMPDIR/r31mc/trial3.mjs (f7a9904, then Part C) | scratch, cost and Q3 | pass (0) each | move unstaged D a.big +0-1, A b.big +900-0 total 901 |
+| npm run validate | F5 with `- path` lines | fail (1) | check-scope-fence: failed with 3 issue(s), against the v1 plan's Phase 10 |
+| npm run validate | F5 table, ID first | fail (1) | check-manifest-coverage: failed with 8 issue(s). All against the v1 review (Q2) |
+| npm run build | Part C final | pass (0) | copied  bin/prompts.mjs |
+| npm run validate | Part C final | fail (1) | check-manifest-coverage: failed with 8 issue(s) (Q2) |
+| the 16 validators after check-manifest-coverage, each run alone with AGENTSMYTH_HOME=src/workflow | Part C final | pass (0) each | validate stops at the first failure |
+| node scripts/validate-example.mjs; node scripts/render-adapters.mjs | Part C final | pass (0) | render-adapters: adapter shims are current |
+| npm run change:test | Part C final | pass (0) | 110/110 change checks passed |
+| npm run verify:test | Part C final | pass (0) | 87/87 verify checks passed |
+| npm run root-resolution:test | Part C final | pass (0) | 28/28 root-resolution drift checks passed |
+| npm run violations:test | Part C final | pass (0) | attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error |
+| npm run conformance:test | Part C final | pass (0) | 57/57 conformance checks passed |
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Part C final | pass (0) | check-council-record: ok |
+| git diff --numstat 5163052 -- bin test | Part C size | pass (0) | change.mjs 171/33, config.mjs 4/2, suite 621/6. 837 lines, under 1,500 |
+| git diff --check | Part C | pass (0) | No output |
+
+`$TMPDIR` is `/var/folders/nt/_rr9ycln2x94rklvjw0g_1mh0000gn/T`.
+
+### Questions (Part C)
+
+- **Q2 — blocking. `npm run validate` can't exit 0 through this phase's touches.** `check-manifest-coverage.mjs:83–124` merges the IDs of every task for the slug (v1 and v2) into one set. It then compares that set with each review's `manifest_ids`, in both directions. The v2 review needs all 30 IDs. The v1 review (`manifest_ids` R1–R12, RI1–RI10) rejects any ID outside its 22. Before F5's tags, the v2 review failed on 8 missing IDs. After them, the v1 review fails on the same 8 (R13–R19, RI11) as `does not declare manifest_id … but a task Changed Files entry touches it`. `check-scope-fence.mjs:193–199` has the same version blindness: it reads the first plan for the slug. Options: (a) pair each review with the tasks of its own version (`<slug>-v<N>` and `-v<N>-p<M>`) in `check-manifest-coverage`, with a violations fixture, and record the same fix for `check-scope-fence` as an open item; (b) widen the v1 review's `manifest_ids` (this rewrites a closed artifact); (c) remove the v2 tags and leave the v2 review failing. **Recommendation: (a).** It is the validator's real defect, and it ships to consumers who version a slug. It touches `src/workflow/validators/`, which is outside this phase. F5's tags are in place, as the Review mapped them.
+- **Q3 — not blocking. A move of a file stored through a pointer-style filter counts as a rewrite.** Under Q1(b), `R` entries are recounted from the stored base (the pointer) against the raw bytes on disk. A 900-line file moved unchanged now counts 901 lines staged and unstaged, where it counted 0 before. The results agree across states. Options: (a) keep it; (b) keep Git's count for `R100` pairs of filtered files. Identical stored content means identical raw content for Git LFS, but not for a filter that drops content such as `head -n 1`, so this would reopen F1 for such filters. **Recommendation: (a).** It fails closed and matches the decision as written.
+
+### Architecture Notes (Part C)
+
+- role: Senior Engineer
+- decision: Q1(b) applies to the counts of changed files on disk that a filter stores, in every state. Deletions keep Git's count.
+- decision: Filtered candidates and folder entries never enter the private batch. Q1(b) recounts their lines anyway, so pairing them would buy no accuracy, and leaving them out means Git never runs a configured filter on an untracked file. This replaces the open item the Review proposed.
+- decision: `-l1000`, chosen by trial (Implementation, F4).
+- tradeoff: `--ignore-errors` plus listing the private index sends any candidate Git would not index to the raw count, never to a throw. A real failure (exit other than 0 or 1, a bad base, a failing diff) still throws with its cause (`list-RI11-midway-cleanup`).
+- constraint: `git add --sparse` requires a Git version that has the flag. CI runners have current Git. A very old local Git would make the private path throw, which fails closed.
+- assumption for Review and Test: re-run the Review's probes A, B, C, D, E, F and K against this code. The temp fallback to `%SystemRoot%\Temp` and the shell filter in `list-F1-filter-command` are proven only by the `windows-latest` CI run (Ship).
+- downstream: on a repo that uses Git LFS, every filtered text file is now counted at its real size (CHANGELOG). Q3 records the move case.
+
+### Branch / Repo Status (Part C)
+
+| Moment | Branch | Status | Notes |
+|---|---|---|---|
+| Entry | feat/wp-r31m-v2-fixes | clean | HEAD f7a9904 |
+| Handoff | feat/wp-r31m-v2-fixes | M CHANGELOG.md, M bin/lib/change.mjs, M test/run-change-tests.mjs, M workflow/artifacts/tasks/wp-r31m-change-checks-v2.md | Only declared paths. Nothing staged. `open-items.yaml` unchanged (no item needed). Build left no generated drift |
+
+### Phase Completion Log (Part C)
+
+| Phase | Status | Completed | Notes |
+|---|---|---|---|
+| Part C — review fixes | blocked | 2026-12-30 | F1–F4 fixed, 12 checks red then green, 110/110. F5 tags added. Validate is blocked on Q2 |

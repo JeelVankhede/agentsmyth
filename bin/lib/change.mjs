@@ -154,20 +154,33 @@ function git(cwd, args, { input, allowFail = false, env = gitEnv() } = {}) {
 
 // The fixed options for every diff: raw names, no colour, no external diff or text conversion, one
 // diff algorithm (others count different lines), submodules always seen, and renames found the same
-// way whatever the person's config says (brief RI1).
-const DIFF = ['-c', 'diff.renames=true', 'diff', '-z', '--no-color', '--no-ext-diff', '--no-textconv', '--diff-algorithm=myers', '--ignore-submodules=none', '-M'];
+// way whatever the person's config says (brief RI1). -l1000 is Git's own default rename limit: it pins
+// diff.renameLimit and keeps the pairing cost bounded (Review F4).
+const DIFF = ['-c', 'diff.renames=true', 'diff', '-z', '--no-color', '--no-ext-diff', '--no-textconv', '--diff-algorithm=myers', '--ignore-submodules=none', '-M', '-l1000'];
+
+// Scratch files never go inside the checked worktree. When the temp folder is there, use the
+// system's own one instead (Review F3).
+function scratchParent(top) {
+  const fallback = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'Temp') : '/tmp';
+  for (const dir of [tmpdir(), fallback]) {
+    let real;
+    try { real = realpathSync(dir); } catch { continue; }
+    const rel = relative(top, real);
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return real;
+  }
+  throw new Error('temporary directory is inside the checked worktree');
+}
+
+// Git unquotes an alternate with C escapes. JSON's \u form isn't one (Review F3).
+const cQuote = (path) => '"' + path.replace(/[\\"\x00-\x1f\x7f]/g,
+  (c) => '\\' + (c === '\\' || c === '"' ? c : c.charCodeAt(0).toString(8).padStart(3, '0'))) + '"';
 
 // Intent-to-add writes both an index and an empty blob. Keep both private, even for
 // a linked worktree where the index and object store live in different directories.
 function compareWithAdditions(top, base, paths) {
   const locate = key => git(top, ['rev-parse', '--path-format=absolute', '--git-path', key])
     .stdout.toString('utf8').replace(/\n$/, '');
-  const parent = realpathSync(tmpdir());
-  const rel = relative(top, parent);
-  if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
-    throw new Error('temporary directory is inside the checked worktree');
-  }
-  const scratch = mkdtempSync(join(parent, 'agentsmyth-change-'));
+  const scratch = mkdtempSync(join(scratchParent(top), 'agentsmyth-change-'));
   try {
     const index = join(scratch, 'index');
     const objects = join(scratch, 'objects');
@@ -177,12 +190,16 @@ function compareWithAdditions(top, base, paths) {
       ...gitEnv(),
       GIT_INDEX_FILE: index,
       GIT_OBJECT_DIRECTORY: objects,
-      // Git accepts a quoted alternate, including paths containing the list separator.
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(locate('objects')),
+      // Quoted, so the list separator and control characters stay part of the path.
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: cQuote(locate('objects')),
     };
-    git(top, ['--literal-pathspecs', 'add', '-N', '-f',
-      '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: paths.join('\0') + '\0' });
-    return diffStreams(top, base, env);
+    // Outside the sparse cone too. A name Git refuses to index is skipped here and then
+    // missed from the private index, so it is counted from disk (Review F2).
+    const add = git(top, ['--literal-pathspecs', 'add', '-N', '-f', '--sparse', '--ignore-errors',
+      '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: paths.join('\0') + '\0', allowFail: true });
+    if (add.status !== 0 && add.status !== 1) throw new Error(`checkChange: git add failed: ${String(add.stderr).trim()}`);
+    const indexed = new Set(split0(git(top, ['ls-files', '-z'], { env }).stdout));
+    return { ...diffStreams(top, base, env), indexed };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -193,15 +210,21 @@ function diffStreams(top, base, env) {
   return { names: diff('--name-status'), stats: diff('--numstat') };
 }
 
-function compare(top, base, candidates) {
+function compare(top, base, candidates, filtered) {
   try {
+    // Folders (a nested repo) and filtered files stay out of the batch: they are counted from
+    // disk, and Git never runs a configured filter on a file that was never tracked (Review F1, F2).
+    const batch = candidates.filter((p) => !p.endsWith('/') && !filtered.has(p));
     // Look for sources before pairing. Even a staged rename may have another,
     // better destination among the eligible files on disk.
-    if (candidates.length) {
+    if (batch.length) {
       const deleted = git(top, [...DIFF, '--no-renames', '--diff-filter=D', '--name-only', base, '--']);
-      // The batch covers every candidate, even an identical restoration that
-      // appears in neither stream. Only unexamined paths need a disk count.
-      if (deleted.stdout.length) return { ...compareWithAdditions(top, base, candidates), remaining: [] };
+      // A path in the private index was examined, even an identical restoration that
+      // appears in neither stream. Only the others need a disk count.
+      if (deleted.stdout.length) {
+        const { names, stats, indexed } = compareWithAdditions(top, base, batch);
+        return { names, stats, remaining: candidates.filter((p) => !indexed.has(p)) };
+      }
     }
     return { ...diffStreams(top, base), remaining: candidates };
   } catch (cause) {
@@ -238,9 +261,9 @@ function readBase(top, base, path) {
 
 // git called the file binary. If neither side has a NUL byte, an attribute such as `-diff` hid a
 // text change, so count it again on copies outside the repo where no attribute can apply (RI3).
-function recount(oldBuf, newBuf) {
+function recount(top, oldBuf, newBuf) {
   if (hasNul(oldBuf) || hasNul(newBuf)) return { added: 0, removed: 0 };
-  const tmp = mkdtempSync(join(tmpdir(), 'agentsmyth-change-'));
+  const tmp = mkdtempSync(join(scratchParent(top), 'agentsmyth-change-'));
   try {
     writeFileSync(join(tmp, 'old'), oldBuf);
     writeFileSync(join(tmp, 'new'), newBuf);
@@ -256,6 +279,29 @@ function recount(oldBuf, newBuf) {
 }
 
 const split0 = (buf) => buf.toString('utf8').split('\0');
+
+// Paths whose `filter` attribute names a driver. Git counts what the filter stores, so these are
+// counted again from the bytes on disk (Review F1, Q1).
+function filteredPaths(top, paths) {
+  const found = new Set();
+  if (!paths.length) return found;
+  const out = split0(git(top, ['check-attr', '-z', '--stdin', 'filter'], { input: paths.join('\0') + '\0' }).stdout);
+  for (let i = 0; i + 2 < out.length; i += 3) {
+    if (!['unspecified', 'unset', 'set'].includes(out[i + 2])) found.add(out[i]);
+  }
+  return found;
+}
+
+const isFile = (top, path) => {
+  try { return lstatSync(join(top, path)).isFile(); } catch { return false; }
+};
+
+// Lines from the bytes on disk, against the stored base for a changed or moved file.
+function rawCount(top, base, entry) {
+  const buf = readDisk(top, entry.path);
+  if (entry.status === 'A') return { added: hasNul(buf) ? 0 : countLines(buf), removed: 0 };
+  return recount(top, readBase(top, base, entry.from ?? entry.path), buf);
+}
 
 function globalExcludes(top) {
   const r = git(top, ['config', '--global', '--path', '--get', 'core.excludesFile'], { allowFail: true });
@@ -340,7 +386,8 @@ export function listChanges(dir, base) {
 
   const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
   const candidates = [...untracked, ...untrustedIgnored(top, baseSha)];
-  const streams = compare(top, baseSha, candidates);
+  const filtered = filteredPaths(top, candidates);
+  const streams = compare(top, baseSha, candidates, filtered);
 
   const entries = new Map();
   const names = split0(streams.names);
@@ -377,7 +424,7 @@ export function listChanges(dir, base) {
     if (added === '-') {
       const oldBuf = entry.status === 'A' ? Buffer.alloc(0) : readBase(top, baseSha, entry.from ?? path);
       const newBuf = entry.status === 'D' ? Buffer.alloc(0) : readDisk(top, path);
-      Object.assign(entry, recount(oldBuf, newBuf));
+      Object.assign(entry, recount(top, oldBuf, newBuf));
     } else {
       entry.added = Number(added);
       entry.removed = Number(removed);
@@ -391,9 +438,21 @@ export function listChanges(dir, base) {
   }
 
   for (const path of streams.remaining) {
-    if (entries.has(path)) continue;
+    const entry = entries.get(path);
+    // A file left out of the batch can still replace a deleted path (D5).
+    if (entry?.status === 'D' && isFile(top, path)) Object.assign(entry, { status: 'M' }, rawCount(top, baseSha, { path, status: 'M' }));
+    if (entry) continue;
     const buf = readDisk(top, path);
     entries.set(path, { path, status: 'A', added: hasNul(buf) ? 0 : countLines(buf), removed: 0 });
+  }
+
+  // Every changed file on disk that a filter stores, in each state (Review F1, Q1).
+  const onDisk = [...entries.values()].filter((e) => e.status !== 'D' && isFile(top, e.path));
+  const seen = new Set(candidates);
+  const unchecked = onDisk.map((e) => e.path).filter((p) => !seen.has(p));
+  const alsoFiltered = filteredPaths(top, unchecked);
+  for (const entry of onDisk) {
+    if (filtered.has(entry.path) || alsoFiltered.has(entry.path)) Object.assign(entry, rawCount(top, baseSha, entry));
   }
 
   const list = [...entries.values()];

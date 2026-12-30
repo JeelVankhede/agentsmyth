@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `override.CORE-REVIEW-001.fail_lines` (800 by default). Files in `paths.generated_outputs` are
   allowed while building and not counted. A file hidden by an ignore rule added during the package,
   or by `.git/info/exclude`, still counts.
+  - Text files stored through a filter (for example Git LFS) now count at their real line count.
 
 ### Changed
 
