@@ -14,7 +14,7 @@ orchestration:
   phase: review
   status: blocked
   next_phase: test
-  blockers: [F1, F2, F5]
+  blockers: [G1, G2, G3]
   user_checkpoint: none
 council:
   mode: single-agent
@@ -22,7 +22,77 @@ council:
 
 # WP-R31m — Change checks before merge, v2 - Review
 
-## Findings
+## Round 2
+
+Round 2 reviews Build parts C (`b58eaf0`) and D (`cf1f66c`), which answered round 1's hold. The object is `git diff f7a9904..cf1f66c -- bin src test`, plus all of `bin/lib/change.mjs` at `cf1f66c`, not only the changed hunks. Single-agent, as in round 1. Q1 to Q4 were decided by the orchestrator (task, Part C and Part D). Review takes those decisions as given and checks the code against them.
+
+Every probe ran in a scratch repo under `$TMPDIR/rv3/`, with its own `HOME`, `GIT_CONFIG_NOSYSTEM=1`, Git 2.46.0 and Node v24.11.0 on macOS. `$TMPDIR` is `/var/folders/nt/_rr9ycln2x94rklvjw0g_1mh0000gn/T`. Scripts: round 1's `probe.mjs`, copied unchanged; `attack.mjs` (S1 to S9); `sparse.mjs`; `sparse2.mjs`; `val.mjs`. Three libraries were compared: `rv3/v1` (5163052, copied from round 1), `rv3/partC` (`git archive b58eaf0 bin/lib`) and the worktree at `cf1f66c`. Outputs sit next to each script (`r1.out`, `attack1.out` to `attack3.out`, `attack-partC.out`, `attack-v1.out`, `sparse.out`, `sparse2.out`, `val-new.out`, `val-old.out`, `orch/*.out`).
+
+### Round 1 findings, re-checked
+
+| Finding | Round 2 status | Evidence from this session |
+|---|---|---|
+| F1 | closed | Probes A and N (`r1.out`): cf1f66c gives `too-big:900` without a deletion and `too-big:901` with one, in the unstaged, staged and committed states. v1 gives `[]` staged and committed. Probe A2: the marker filter ran 0 times, with and without the deletion. The orchestrator's `check.mjs` F1 rows agree |
+| F2 | closed for the round 1 states. G2 is a new sparse-index case | Probes B, C and E: cf1f66c matches v1 in every row, with and without a deletion. `check.mjs` F2 rows agree |
+| F3 | closed | Probe F: `[]`, no scratch folder left. Probe K: `ctl\u0001x` now gives `R +1-1`. S5 tried 8 more repo folder names (backslash, trailing backslash, tab, DEL, newline, quote, a literal `\012`, `a\"b`), and each gave `R new.txt<old.txt +1-1` with no scratch folder left. A non-UTF-8 folder name could not be made: APFS refused it (`EILSEQ`) |
+| F4 | closed | Probe D: with `diff.renameLimit=1`, `R +1-1` both unstaged and staged. `f4.mjs`: cf1f66c gives `[]` in all 4 rows, where v1 gives `too-big:2002` in 3. Above the bound, see S8 under Probed, no finding |
+| F5 | closed | `npm run validate` exit 0, `check-manifest-coverage: ok`, both v2 review and task checked |
+
+### Findings (round 2)
+
+Five found. Three need Build changes before Test (G1, G2, G3). G4 and G5 are smaller, and G5 is older than v2. Nothing is resolved yet and no waiver is requested.
+
+- **G1 — P2 — `bin/lib/change.mjs:313` (`cat-file --filters` in `baseReader`), with `:265` (`recount` counts 0 when either side has a NUL) — R8, RI1, RI3. CONFIRMED.** The trusted base is the stored blob after *every* checkout conversion, not only after the trusted smudge. `working-tree-encoding` is one of those conversions, and the repo can set it in `.git/info/attributes`, which no check sees. A UTF-16 base has NUL bytes, so `recount` calls the pair binary and counts 0 lines.
+  - Reproduction (S1): the global `.gitconfig` has `[filter "pass"]` with `clean = cat` and `smudge = cat`. Any driver in global config works, for example the one `git lfs install` writes. The base has a 50-line `f.txt`. `.git/info/attributes` holds `f.txt filter=pass working-tree-encoding=UTF-16LE`. `f.txt` is rewritten with 1,800 ASCII lines. Plan `['f.txt']`, step `build`.
+  - Observed: cf1f66c lists `M f.txt +0-0` and returns `[]` unstaged, staged and committed. b58eaf0 (Part C) lists `+1800-50` and returns `too-big:1850` in all three states. At cf1f66c, the same driver in the repo's own config (not trusted) also gives `too-big:1850`. So Part D reopens a hole Part C had closed. v1 gives `+1-50` here (see G5).
+  - Fix: read `working-tree-encoding` in the same `check-attr` call (`check-attr -z --stdin filter working-tree-encoding`). Never take the `--filters` base for a path that has it. Use the stored blob instead, as for an untrusted driver. A broader guard is also possible: if the smudged base has a NUL in the probe window and the stored blob does not, use the stored blob. Add `size-G1-encoding-smudge` with the S1 state, expecting too-big in all three states.
+
+- **G2 — P2 — `bin/lib/change.mjs:189-202` (the private add, `ls-files` and diff) — RI7, R2, R16, R17, RI11. CONFIRMED.** With a sparse index (`index.sparse=true`, set here by `sparse-checkout reapply --sparse-index`), `git add -N --sparse` on the private index copy corrupts that copy or crashes. v1 judged the same states.
+  - Reproduction (`sparse.mjs`): a cone sparse checkout of `in`, a sparse index, `rm in/keep.txt` and an untracked `out/n.txt` outside the cone. v1 lists `D in/keep.txt +0-1` and `A out/n.txt +4-0`. cf1f66c throws `invalid git numstat: unmatched or duplicate path: out/b.txt`. With an untracked `in/new.txt` added too, cf1f66c throws `git add failed: hint: The sparse index is expanding to a full index…`. In `sparse2.mjs` that add died on `SIGSEGV`. Without the sparse index, all three states match v1.
+  - `sparse2.mjs` ran the same add on a private index copy. With no extra setting, the copy listed `in/keep.txt` and `out/b.txt` three times each and had no `out/n.txt`. The diff then reported `A out/b.txt` twice, though `out/b.txt` is an unchanged tracked file. `-c advice.sparseIndexExpanded=false` changed nothing. With `-c index.sparse=false` on the add, the listing and the diff: exit 0, the index lists `out/n.txt` (and `in/new.txt`), and the diff gives `D in/keep.txt`, `A out/n.txt` (and `A in/new.txt`). The strict numstat reader turned the corrupt result into a throw, not a wrong count. So this fails closed, as F2 did.
+  - Fix: add `-c index.sparse=false` to every Git call made with the private environment (the add, `ls-files` and `diffStreams`). Add `list-G2-sparse-index` with both states, expecting v1's results, and check that the real index bytes stay unchanged.
+
+- **G3 — P2 — `bin/lib/change.mjs:302-307` (the trust rule in `baseReader`) — R8, RI1, RI3. CONFIRMED for a pointer driver that reads a store inside the repo's Git folder. PLAUSIBLE for real Git LFS.** The rule trusts the smudge *command* when it comes from global or system config. But a pointer driver's output depends on its object store too. For Git LFS that store is inside the repo's own Git folder (`.git/lfs/objects`). Anyone who can write `.git/info/attributes` can write there as well.
+  - Reproduction (S2): a global pointer driver like the one in the orchestrator's `q3.mjs`, but with its store under `$(git rev-parse --absolute-git-dir)/ptr`, where LFS keeps its store. The base has a 900-line `a.dat`, stored as a 3-line pointer. `a.dat` is rewritten with 1,800 new lines, and the same bytes are written to `.git/ptr/<sha256 of the old content>`.
+  - Observed: cf1f66c lists `M a.dat +0-0` and returns `[]`. b58eaf0 lists `+1800-3` and returns `too-big:1803`. Without the store write, cf1f66c lists `+1800-900` and returns `too-big:2700`, which is right.
+  - Not established: whether real `git-lfs smudge` checks a local object's hash before printing it. git-lfs is not installed here. From memory, not verified: it compares the object's size with the pointer, not its hash, so a replacement of the same size would pass. A repo-level `lfs.storage` setting may also move the store (not verified).
+  - Fix: Q5.
+
+- **G4 — P3 — `bin/lib/change.mjs:521` (deletions skip the recount) — R8. Older than v2.** A deleted filtered file still counts Git's lines, which are the stored pointer's lines. Part D can now read the real base through a trusted smudge, but deletions don't use it.
+  - Reproduction (S7): a trusted global pointer driver, and two 900-line `.dat` files deleted. cf1f66c lists `D a.dat +0-3` and `D b.dat +0-3` and returns `[]`, both unstaged and committed. b58eaf0 and v1 give the same. 1,800 lines were removed.
+  - Fix: for a `D` entry of a filtered path with a trusted driver, count `countLines(baseOf(path))` as removed (0 with a NUL). Whatever Q5 decides about trust applies here too. Add `size-G4-filtered-delete`.
+
+- **G5 — P3 — `bin/lib/change.mjs:285-292` (only `filter` is read) and `:488-498` — RI3, R8. Older than v2: v1 has it too.** `working-tree-encoding` alone, set in `.git/info/attributes`, makes Git read the ASCII file as UTF-16 and count it as one line.
+  - Reproduction (S1, second state): the base has a 50-line `f.txt`. `.git/info/attributes` holds `f.txt working-tree-encoding=UTF-16LE`. `f.txt` is rewritten with 1,800 lines. v1, b58eaf0 and cf1f66c all list `M f.txt +1-50` and return `[]` in all three states.
+  - Fix: use G1's `check-attr` call. For a path with `working-tree-encoding` whose disk bytes have no NUL, recount from raw bytes (stored blob against disk), as Q1(b) does for filters. Or record it as an open item. It is the same "the agent's config hides work" case as F1.
+
+### Probed, no finding
+
+- **Trust scope (S4).** Can the repo make a smudge look global or system? A smudge that prints the file on disk was placed four ways. Through `include.path` in the repo's config, `--show-scope` reports `local`. Through `includeIf.gitdir:`, `local`. Through `extensions.worktreeConfig` with `config --worktree`, `worktree`. Each of the three gave `too-big:1830`, so each was not trusted. In global config (the control) it gave `[]`, trusted as Q4 decided. `commandEnv` strips `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT` (round 1). Only the scope column of `--show-scope` is read. A multi-line value's second line would read as an unknown scope, so it fails closed (code reading, not tried).
+- **What the smudge runs with (S9).** It runs in the repo's top folder. Its environment carries the checker's `-c` flags as `GIT_CONFIG_PARAMETERS`, plus `GIT_OPTIONAL_LOCKS`, `GIT_PREFIX` and `GIT_EXEC_PATH`. One run per `listChanges` call for a pure move.
+- **Scratch `--no-index` pairing (S3).** Eight file names (newline, tab, leading dash, quote, leading space, backslash, nested folder, `é`): pure moves list `R +0-0` unstaged and return `[]` staged, staged and then edited, staged after the edit, and committed. A symlink destination stays `D -3` plus `A +1`. A binary move gives `R +0-0`. A 20 MB move (400,000 lines) gives `R +0-0` in 503 ms, and `[]` with one line appended. 40 pure moves total 0 lines. 40 edited moves total 40. 1,100 pure moves total 0, because exact pairing has no limit. 1,100 edited moves go past `-l1000` and become 1,100 D plus 1,100 A, 9,900 lines against a real 1,100. That is an overcount. No scratch folder was left in any row. 1,100 filtered files took about 44 s (Residual Risk).
+- **Above F4's bound (S8), unfiltered.** 999 edited moves stay `R`, 999 lines, unstaged and staged. 1,001 become D plus A, 11,011 lines. Git skips inexact pairing silently (the checker doesn't read stderr when Git exits 0). It never undercounts. With `fail_lines` raised above about 2,000, it could raise a false too-big.
+- **F2's `--ignore-errors` and the index listing.** Probes B, C and E and S6 without a sparse index: names Git refuses go to `remaining` and are counted from disk. A crashed add has no exit status, so it throws. Sparse checkout plus a filtered untracked file outside the cone plus a deletion (S6, no sparse index): `A out/new.big +900-0`, `too-big:908`. With a sparse index, see G2.
+- **Q2 validator (`val.mjs`, against both the cf1f66c and f7a9904 validators).** Removing R3 from the v2 review, which only `multi-v2-p2` tags, fails with `does not declare manifest_id R3`. A v1 review with only a v2 task fails with `no corresponding task … at version 1 or lower`. Two gaps pass, and both pass on the f7a9904 validator too, so the change doesn't add them. A v2 review that declares only v1's IDs passes when the v2 tasks carry no tags. A v3 review with no v3 task passes against the v1 and v2 tasks. `check-artifacts` already checks that a review's `version` matches its file name, so a review can't pick its version to dodge tasks. `-p<P>` parts are read through the same pattern, digits only.
+
+### Questions (round 2)
+
+- **Q5 — G3. What makes a trusted smudge's output trustworthy?** Options: (a) For a Git LFS pointer (`version https://git-lfs.github.com/spec/v1`, `oid sha256:<hex>`, `size <n>`), use the smudged base only when its sha256 and size match the pointer. Otherwise, and for every driver that isn't LFS, use the stored blob, which is Part C's count. (b) Keep Q4(a) and record the store as residual risk and an open item. (c) Q4(c): trust no smudge. **Recommendation: (a).** It costs one hash per filtered base and no extra Git call. It keeps A1 for Git LFS, and it fails closed for every other driver. It changes Q4's result for pointer drivers that aren't LFS (they then overcount, never undercount). The suite's `list-Q3-*` checks use a pointer that isn't LFS, so they would need LFS-format pointers. That makes it a product decision.
+
+- **Q5 — decision.** Decided by the user in chat on 2026-12-30: a file with a `filter` or `working-tree-encoding` attribute is counted from its real contents (stored blob against disk bytes), never through a smudge or any configured filter. The trusted-smudge base of Part D is removed. A pure move of such a file counts as a rewrite; A1 still holds for every other file. This closes G1 and G3 by removing the mechanism and covers G5.
+- **Round 2 was cut short.** The review session hit its usage limit after writing the findings above and before updating the Severity Summary, Requirement Coverage, Verification Reviewed and Recommendation. Those sections still show round 1. Round 3 completes them.
+
+### Architecture Notes (round 2)
+
+- role: Staff Reviewer
+- decision: single-agent again (Standard class). The object is the committed diff and the full current `change.mjs`, not Part C's or Part D's account. Before-and-after claims use `git archive` copies of `b58eaf0` and `5163052`.
+- decision: G1 and G3 are P2, not P1. Each needs a crafted `.git` state and a driver in the person's global config, like F1. But each lets an 1,800-line rewrite count 0 in every state, which Part C had caught. G2 fails closed, like F2, but throws on a state v1 judged (RI7).
+- tradeoff: G1's narrow fix (skip `--filters` for `working-tree-encoding` paths) keeps A1 for LFS. The broad NUL guard also covers conversions not tried here.
+- assumption: G3 for real Git LFS depends on whether git-lfs checks local object hashes. Q5(a) removes that dependence.
+- downstream — Build: fix G1 and G2, then G3 once Q5 is answered. Fix G4 and G5 or record them as open items. Add the named checks, red first, then green.
+- downstream — Test: rerun every suite and S1, S2, S6, S7 and `sparse.mjs`.
+
+## Findings (round 1)
 
 Five found. Three need Build changes before Test (F1, F2, F5). Two are smaller (F3, F4). Nothing is resolved yet and no waiver is requested.
 
