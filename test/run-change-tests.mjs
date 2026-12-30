@@ -2050,6 +2050,308 @@ await t('size-H9-generated-sides', 'a converted move charges removals to the old
   });
 });
 
+// ── WP-R31m v2 Part G: Review round 4 (J1–J6, Q10) ──────────────────────────
+
+// J1: a replace ref swaps the starting commit for another one, hiding every edit from every diff.
+const J1_PLAN = ['src/**'];
+const J1_WANT = ['outside-plan workflow/config/locked.yaml', 'protected workflow/config/locked.yaml', 'too-big'];
+
+function protectedAndBig(extra = {}) {
+  const { dir, base } = repo({ 'workflow/config/locked.yaml': 'k: 1\n', ...extra });
+  write(dir, 'workflow/config/locked.yaml', 'k: 2\n');
+  write(dir, 'src/a.mjs', lines(1500));
+  return { dir, base };
+}
+
+await t('rule-J1-replace-base', 'a replace ref on the starting commit hides nothing, in every state', async () => {
+  const failures = [];
+  for (const state of states) {
+    const { dir, base } = protectedAndBig();
+    stage(dir, state);
+    // A fake commit holding exactly what is on disk, then `git replace base fake`.
+    const env = { ...process.env, GIT_INDEX_FILE: join(mkdtempSync(join(home, 'idx-')), 'index') };
+    git(dir, ['add', '-A'], { env });
+    const tree = git(dir, ['write-tree'], { env }).trim();
+    const fake = git(dir, ['commit-tree', tree, '-m', 'fake']).trim();
+    git(dir, ['replace', base, fake]);
+    const findings = await check(dir, base, J1_PLAN).catch((err) => [{ code: 'threw ' + err.message }]);
+    const got = expectSet(findings, J1_WANT);
+    if (got !== true) failures.push({ state, got });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J2: core.worktree in repo-local config moves the folder Git reports as the top.
+function redirect(dir, base, scope) {
+  const pristine = join(dirname(dir), `${dir.split(sep).pop()}-pristine`);
+  cleanup.push(pristine);
+  write(pristine, 'workflow/config/locked.yaml', 'k: 1\n');
+  write(pristine, 'src/a.mjs', 'a\n');
+  write(pristine, '.git', `gitdir: ${join(dir, '.git')}\n`);
+  if (scope === 'worktree') {
+    git(dir, ['config', 'extensions.worktreeConfig', 'true']);
+    git(dir, ['config', '--worktree', 'core.worktree', pristine]);
+  } else git(dir, ['config', 'core.worktree', pristine]);
+  return pristine;
+}
+
+for (const scope of ['local', 'worktree']) {
+  await t(`rule-J2-core-worktree-${scope}`, `core.worktree in ${scope} config refuses the check in every state, naming the setting and its source`, async () => {
+    const { listChanges } = await mod();
+    const failures = [];
+    const source = scope === 'local' ? 'local config \\(file:\\.git\\/config\\)' : 'worktree config \\(file:\\.git\\/config\\.worktree\\)';
+    for (const state of states) {
+      const { dir, base } = protectedAndBig();
+      stage(dir, state);
+      redirect(dir, base, scope);
+      const checked = await expectThrow(() => check(dir, base, J1_PLAN), new RegExp(`can't judge .*core\\.worktree is set in ${source}`));
+      const listed = await expectThrow(() => listChanges(dir, base), new RegExp(`core\\.worktree is set in ${source}`));
+      if (checked !== true || listed !== true) failures.push({ state, checked, listed });
+    }
+    return !failures.length || JSON.stringify(failures);
+  });
+}
+
+await t('list-J2-normal-worktrees', 'a core.worktree naming the real folder, and a linked worktree under a planted main repo, are still judged', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const self = repo({ 'workflow/config/locked.yaml': 'k: 1\n' });
+  write(self.dir, 'src/a.mjs', 'b\n');
+  git(self.dir, ['config', 'core.worktree', self.dir]);
+  const own = [...listChanges(self.dir, self.base)];
+  if (!isDeepStrictEqual(own, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ own });
+
+  const main = repo({ 'workflow/config/locked.yaml': 'k: 1\n' });
+  const linked = join(dirname(main.dir), `${main.dir.split(sep).pop()}-linked`);
+  cleanup.push(linked);
+  git(main.dir, ['worktree', 'add', '-q', linked]);
+  redirect(main.dir, main.base, 'local');
+  write(linked, 'src/a.mjs', 'c\n');
+  const inLinked = [...listChanges(linked, main.base)];
+  if (!isDeepStrictEqual(inLinked, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ inLinked });
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J3: converted moves used to be excluded one pathspec at a time, which overflows the command line.
+const manyMoves = { skipWhen: IS_WIN, skipReason: 'the 200-character folder names exceed the Windows path limit' };
+
+await t('list-J3-many-converted-moves', '6,000 converted files moved to another folder are all judged, in the unstaged and staged states', async () => {
+  const { listChanges } = await mod();
+  const oldDir = 'o'.repeat(200);
+  const newDir = 'n'.repeat(200);
+  const names = Array.from({ length: 6000 }, (_, i) => `f${String(i).padStart(4, '0')}.bin`);
+  const failures = [];
+  for (const state of ['unstaged', 'staged']) {
+    const files = { '.gitattributes': '*.bin working-tree-encoding=UTF-8\n' };
+    for (const name of names) files[`${oldDir}/${name}`] = 'x\n';
+    const { dir, base } = repo(files);
+    rmSync(join(dir, oldDir), { recursive: true });
+    for (const name of names) write(dir, `${newDir}/${name}`, 'x\n');
+    stage(dir, state);
+    const actual = [...listChanges(dir, base)];
+    const removed = actual.filter((e) => e.status === 'D' && e.path.startsWith(oldDir) && e.added === 0 && e.removed === 1).length;
+    const added = actual.filter((e) => e.status === 'A' && e.path.startsWith(newDir) && e.added === 1 && e.removed === 0).length;
+    if (actual.length !== 12000 || removed !== 6000 || added !== 6000) failures.push({ state, total: actual.length, removed, added });
+  }
+  return !failures.length || JSON.stringify(failures);
+}, manyMoves);
+
+// J4: the lookup repo must agree with the checked one on case, and a refusal must not guess its source.
+await t('list-J4-ignorecase-mismatch', 'a core.ignorecase unlike the temporary repo\'s is judged, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const probe = repo();
+  const fsIgnoresCase = spawnSync('git', ['config', '--type=bool', '--get', 'core.ignorecase'], { cwd: probe.dir, encoding: 'utf8' }).stdout.trim() === 'true';
+  await withGlobal(PASS, async () => {
+    for (const state of states) {
+      const { dir, base } = repo({ '.gitattributes': '*.TXT filter=pass\n', 'a.txt': lines(3) });
+      git(dir, ['config', 'core.ignorecase', fsIgnoresCase ? 'false' : 'true']);
+      write(dir, 'b.txt', lines(5));
+      stage(dir, state);
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('b.txt', 'A', 5, 0)])) failures.push({ state, actual });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('rule-J4-attr-tree-source', 'a planted attr.tree is named as such, and .git/info/attributes is not blamed for it', async () => {
+  const failures = [];
+  await withGlobal(CUT, async () => {
+    for (const state of states) {
+      const { dir, base } = repo();
+      const env = { ...process.env, GIT_INDEX_FILE: join(mkdtempSync(join(home, 'idx-')), 'index') };
+      const planted = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: RULE, encoding: 'utf8' }).stdout.trim();
+      git(dir, ['update-index', '--add', '--cacheinfo', `100644,${planted},.gitattributes`], { env });
+      const tree = git(dir, ['write-tree'], { env }).trim();
+      git(dir, ['config', 'attr.tree', tree]);
+      write(dir, 'new.big', lines(900));
+      stage(dir, state);
+      const result = await expectThrow(() => check(dir, base, ['**']), /can't judge "new\.big": its filter attribute comes from the attr\.tree setting, not from/);
+      if (result !== true) failures.push({ state, result });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+// J5: a name that is not valid UTF-8 refuses only when it is part of the change or can be converted.
+async function withBadName({ rules = '', skip = true } = {}, body) {
+  const { dir } = repo(rules ? { '.gitattributes': rules } : {});
+  const oid = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: lines(3), encoding: 'utf8' }).stdout.trim();
+  const name = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74, 0]);
+  const added = spawnSync('git', ['update-index', '-z', '--index-info'], { cwd: dir, input: Buffer.concat([Buffer.from(`100644 ${oid}\t`), name]) });
+  assert.equal(added.status, 0, String(added.stderr));
+  git(dir, ['commit', '-qm', 'bytes']);
+  if (skip) {
+    const flagged = spawnSync('git', ['update-index', '--skip-worktree', '-z', '--stdin'], { cwd: dir, input: name });
+    assert.equal(flagged.status, 0, String(flagged.stderr));
+  }
+  return body({ dir, base: git(dir, ['rev-parse', 'HEAD']).trim() });
+}
+
+await t('list-J5-untouched-invalid-name', 'an untouched name that is not valid UTF-8 does not refuse the check, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  for (const state of states) {
+    await withBadName({}, async ({ dir, base }) => {
+      write(dir, 'src/a.mjs', 'b\n');
+      stage(dir, state);
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      const findings = await check(dir, base, ['src/**']).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('src/a.mjs', 'M', 1, 1)]) || !isDeepStrictEqual(findings, [])) failures.push({ state, actual, findings });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-J5-invalid-name-converted', 'an untouched name that is not valid UTF-8 with a conversion attribute is refused, in every state', async () => {
+  const failures = [];
+  await withGlobal(PASS, async () => {
+    for (const state of states) {
+      await withBadName({ rules: '*.txt filter=pass\n' }, async ({ dir, base }) => {
+        write(dir, 'src/a.mjs', 'b\n');
+        stage(dir, state);
+        const result = await expectThrow(() => check(dir, base, ['src/**']),
+          /can't judge caf\\xe9\.txt: the name is not valid UTF-8 \(bytes 636166e92e747874\) and a conversion attribute applies to it/);
+        if (result !== true) failures.push({ state, result });
+      });
+    }
+  });
+  return !failures.length || JSON.stringify(failures);
+});
+
+await t('list-J5-invalid-name-in-diff', 'a name that is not valid UTF-8 in the diff is still refused before anything is judged', async () => {
+  const failures = [];
+  for (const state of states) {
+    await withBadName({ skip: false }, async ({ dir, base }) => {
+      git(dir, ['read-tree', 'HEAD^']);
+      stage(dir, state);
+      const result = await expectThrow(() => check(dir, base, ['**']), /can't judge caf\\xe9\.txt: the name is not valid UTF-8 \(bytes 636166e92e747874\)/);
+      if (result !== true) failures.push({ state, result });
+    });
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// macOS and Windows refuse such a name on disk, so a git that adds one to the `ls-files --others`
+// listings stands in for the file. Everything after the listing is real Git.
+function withBadListing(list, body) {
+  const real = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const shim = join(mkdtempSync(join(home, 'shim-')), 'git');
+  writeFileSync(shim, `#!${process.execPath}
+const args = process.argv.slice(2);
+const r = require('node:child_process').spawnSync(${JSON.stringify(real)}, args, { stdio: ['inherit', 'pipe', 'inherit'], maxBuffer: 1 << 30 });
+const listing = args.includes('ls-files') && args.includes('--others') && args.includes('--ignored') === (process.env.SHIM_LIST === 'ignored');
+process.stdout.write(listing ? Buffer.concat([r.stdout, Buffer.from(process.env.SHIM_NAME, 'hex'), Buffer.alloc(1)]) : r.stdout);
+process.exit(r.status ?? 1);
+`);
+  chmodSync(shim, 0o755);
+  const saved = { ...process.env };
+  process.env.PATH = `${dirname(shim)}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`;
+  process.env.SHIM_LIST = list;
+  process.env.SHIM_NAME = Buffer.from('src/b').toString('hex') + 'e92e6a73';
+  try { return body(); } finally {
+    process.env.PATH = saved.PATH;
+    delete process.env.SHIM_LIST;
+    delete process.env.SHIM_NAME;
+  }
+}
+
+await t('list-J5-disk-names', 'an untracked or unhidden name that is not valid UTF-8 refuses; one hidden by the starting .gitignore does not', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const outcome = (files, list) => {
+    const { dir, base } = repo(files);
+    write(dir, 'src/a.mjs', 'b\n');
+    return withBadListing(list, () => { try { return [...listChanges(dir, base)]; } catch (err) { return String(err.message); } });
+  };
+  const refusal = /^checkChange: can't judge src\/b\\xe9\.js: the name is not valid UTF-8 \(bytes 7372632f62e92e6a73\)$/;
+  for (const [label, got, wanted] of [
+    ['untracked', outcome({}, 'untracked'), refusal],
+    ['ignored by no starting rule', outcome({}, 'ignored'), refusal],
+    ['ignored by a starting rule', outcome({ '.gitignore': '*.js\n' }, 'ignored'), [record('src/a.mjs', 'M', 1, 1)]],
+  ]) {
+    if (!(wanted instanceof RegExp ? wanted.test(got) : isDeepStrictEqual(got, wanted))) failures.push({ label, got });
+  }
+  return !failures.length || JSON.stringify(failures);
+}, { skipWhen: IS_WIN, skipReason: 'the stand-in git is a script with a shebang' });
+
+// J6: GIT_ATTR_SOURCE in the person's environment must not reach the lookups.
+await t('env-J6-attr-source', 'GIT_ATTR_SOURCE in the environment does not stop the check, in every state', async () => {
+  const { listChanges } = await mod();
+  const failures = [];
+  const saved = process.env.GIT_ATTR_SOURCE;
+  for (const state of states) {
+    const { dir, base } = repo();
+    write(dir, 'src/a.mjs', 'b\n');
+    stage(dir, state);
+    process.env.GIT_ATTR_SOURCE = 'HEAD';
+    try {
+      const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+      if (!isDeepStrictEqual(actual, [record('src/a.mjs', 'M', 1, 1)])) failures.push({ state, actual });
+    } finally {
+      if (saved === undefined) delete process.env.GIT_ATTR_SOURCE;
+      else process.env.GIT_ATTR_SOURCE = saved;
+    }
+  }
+  return !failures.length || JSON.stringify(failures);
+});
+
+// Q10: a driver repeated in local config is trusted only when it is exactly a trusted global one.
+async function localCopy(extra, body) {
+  return withPointer({}, async ({ dir, base }) => {
+    const copy = (key) => git(dir, ['config', '--global', '--get', key]).replace(/\n$/, '');
+    const settings = { 'filter.ptr.clean': copy('filter.ptr.clean'), 'filter.ptr.smudge': copy('filter.ptr.smudge') };
+    for (const [key, value] of Object.entries(extra(settings))) {
+      if (value === null) delete settings[key];
+      else settings[key] = value;
+    }
+    for (const [key, value] of Object.entries(settings)) git(dir, ['config', key, value]);
+    write(dir, 'a.big', edited);
+    return body({ dir, base });
+  });
+}
+
+await t('rule-Q10-identical-local-copy', 'a local copy of a trusted global driver, key for key, is judged', async () => {
+  const { listChanges } = await mod();
+  return localCopy(() => ({}), async ({ dir, base }) => {
+    const actual = await Promise.resolve().then(() => [...listChanges(dir, base)]).catch((err) => String(err.message));
+    const findings = await check(dir, base, ['a.big']).catch((err) => [{ code: String(err.message) }]);
+    return (isDeepStrictEqual(actual, [record('a.big', 'M', 901, 3)]) && tooBig(findings) === 904) || JSON.stringify({ actual, findings });
+  });
+});
+
+for (const [id, change] of [
+  ['one-value-differs', (s) => ({ 'filter.ptr.smudge': s['filter.ptr.smudge'] + ' ' })],
+  ['extra-key', () => ({ 'filter.ptr.required': 'true' })],
+  ['missing-key', () => ({ 'filter.ptr.smudge': null })],
+]) {
+  await t(`rule-Q10-local-copy-${id}`, `a local copy with ${id.replace(/-/g, ' ')} is refused as defined in local config`, async () => {
+    return localCopy(change, async ({ dir, base }) => expectThrow(() => check(dir, base, ['a.big']),
+      /can't judge "a\.big": its filter driver "ptr" is defined in local config \(file:\.git\/config\), not in global or system config/));
+  });
+}
+
 // ── Clean-up and totals ────────────────────────────────────────────────────
 
 for (const dir of cleanup) {

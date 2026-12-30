@@ -139,11 +139,16 @@ const BINARY_PROBE = 8000;
 
 // git without the variables it exports to hooks (GIT_DIR, GIT_INDEX_FILE…), so a hook can't point
 // the check at another repo (brief RI4). Pathspec magic stays on whatever the person's environment
-// says, so an excluded name is excluded (Review H3).
+// says, so an excluded name is excluded (Review H3). Replace refs are never followed: one on the
+// starting commit would swap it for another for every comparison (Review J1). GIT_ATTR_SOURCE is
+// dropped: it names a tree that only the real repo has, and every lookup here passes its own (J6).
 function gitEnv() {
-  return commandEnv(process.env, {
+  const env = commandEnv(process.env, {
     GIT_LITERAL_PATHSPECS: '0', GIT_GLOB_PATHSPECS: '0', GIT_NOGLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0',
+    GIT_NO_REPLACE_OBJECTS: '1',
   });
+  for (const key of Object.keys(env)) if (key.toUpperCase() === 'GIT_ATTR_SOURCE') delete env[key];
+  return env;
 }
 
 function git(cwd, args, { input, allowFail = false, env = gitEnv() } = {}) {
@@ -166,27 +171,49 @@ function cannotJudge(message) {
   return Object.assign(new Error(`checkChange: ${message}`), { cannotJudge: true });
 }
 
-// Names are judged as text. A name that is not valid UTF-8 would be read back as a different
-// path, so it is refused before anything is judged (Review H5).
-function strictText(bytes) {
+// Git prints names as bytes. A name that is valid UTF-8 is that text. Any other name is kept as
+// "\0" and the hex of its bytes: a real name never holds a NUL, so it can't be confused with one,
+// and it still goes back to Git as the same bytes (Review H5, J5). It is refused only when it is
+// part of the change or Git could convert it, so one such name elsewhere in the base is harmless.
+const BAD = '\0';
+const isBad = (name) => name.startsWith(BAD);
+const bytesOf = (name) => (isBad(name) ? Buffer.from(name.slice(1), 'hex') : Buffer.from(name, 'utf8'));
+
+function nameOf(bytes) {
   const text = bytes.toString('utf8');
-  if (!Buffer.from(text, 'utf8').equals(bytes)) {
-    const shown = [...bytes].map((b) => (b > 0x20 && b < 0x7f && b !== 0x5c ? String.fromCharCode(b) : '\\x' + b.toString(16).padStart(2, '0'))).join('');
-    throw cannotJudge(`can't judge ${shown}: the name is not valid UTF-8 (bytes ${bytes.toString('hex')})`);
-  }
-  return text;
+  return Buffer.from(text, 'utf8').equals(bytes) ? text : BAD + bytes.toString('hex');
 }
 
-function split0(buf) {
+function badName(name, why = '') {
+  const bytes = bytesOf(name);
+  const shown = [...bytes].map((b) => (b > 0x20 && b < 0x7f && b !== 0x5c ? String.fromCharCode(b) : '\\x' + b.toString(16).padStart(2, '0'))).join('');
+  return cannotJudge(`can't judge ${shown}: the name is not valid UTF-8 (bytes ${bytes.toString('hex')})${why}`);
+}
+
+function splitRaw(buf) {
   const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf));
   const parts = [];
   let start = 0;
   for (let end = bytes.indexOf(0); ; end = bytes.indexOf(0, start)) {
-    parts.push(strictText(bytes.subarray(start, end === -1 ? bytes.length : end)));
+    parts.push(bytes.subarray(start, end === -1 ? bytes.length : end));
     if (end === -1) return parts;
     start = end + 1;
   }
 }
+
+// Names, with any that is not valid UTF-8 kept as it is.
+const splitNames = (buf) => splitRaw(buf).map(nameOf);
+
+// Names that are judged: one that is not valid UTF-8 is refused.
+function split0(buf) {
+  return splitNames(buf).map((name) => {
+    if (isBad(name)) throw badName(name);
+    return name;
+  });
+}
+
+// Names back to the bytes Git expects on its input.
+const joinNames = (names) => Buffer.concat(names.flatMap((name) => [bytesOf(name), Buffer.alloc(1)]));
 
 // The fixed options for every diff: raw names, no colour, no external diff or text conversion, one
 // diff algorithm (others count different lines), submodules always seen, and renames found the same
@@ -250,6 +277,10 @@ function openScratch(top) {
     const bare = join(dir, 'bare');
     const format = git(top, ['rev-parse', '--show-object-format']).stdout.toString('utf8').trim();
     git(dir, ['init', '-q', '--bare', '--template=', `--object-format=${format}`, bare]);
+    // Attribute patterns match names by this setting, and a new repo takes it from the file system
+    // under the temporary folder, not from the checked repo (Review J4).
+    const ignoreCase = git(top, ['config', '--type=bool', '--get', 'core.ignorecase'], { allowFail: true });
+    git(dir, [`--git-dir=${bare}`, 'config', 'core.ignorecase', ignoreCase.status === 0 && ignoreCase.stdout.toString('utf8').trim() === 'true' ? 'true' : 'false']);
     return {
       dir, bare, noAttributes, rulesIndex: join(dir, 'rules-index'),
       env: { ...gitEnv(), GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: join(dir, 'objects'), GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates },
@@ -262,7 +293,10 @@ function openScratch(top) {
   }
 }
 
-const isRules = (path) => path === '.gitattributes' || path.endsWith('/.gitattributes');
+const isRules = (path) => {
+  const text = isBad(path) ? bytesOf(path).toString('latin1') : path;
+  return text === '.gitattributes' || text.endsWith('/.gitattributes');
+};
 
 // Git falls back to the index for an attributes file missing on disk, so staging one, or staging
 // its removal, would change the result (Review H2, Q7). The private index drops every such file
@@ -272,19 +306,21 @@ function prepareIndex(top, scratch) {
   const tracked = new Set();
   const stale = new Set();
   const sparse = [];
-  for (const record of split0(git(top, ['ls-files', '-z', '-s', '-t'], { env: scratch.env }).stdout)) {
-    if (!record) continue;
-    const path = record.slice(record.indexOf('\t') + 1);
-    if (exists(top, path)) tracked.add(path);
-    else if (isRules(path) && record[0] === 'S') sparse.push(record.slice(2));
+  for (const record of splitRaw(git(top, ['ls-files', '-z', '-s', '-t'], { env: scratch.env }).stdout)) {
+    if (!record.length) continue;
+    const path = nameOf(record.subarray(record.indexOf(9) + 1));
+    // A name that is not valid UTF-8 can't be looked up on disk by its text. It stays a path to
+    // look attributes up for (Review J5).
+    if (isBad(path) || exists(top, path)) tracked.add(path);
+    else if (isRules(path) && record[0] === 0x53) sparse.push(record.subarray(2));
     else if (isRules(path)) stale.add(path);
   }
   if (stale.size) {
-    git(top, ['update-index', '-z', '--force-remove', '--stdin'], { env: scratch.env, input: [...stale].join('\0') + '\0' });
+    git(top, ['update-index', '-z', '--force-remove', '--stdin'], { env: scratch.env, input: joinNames([...stale]) });
   }
   if (sparse.length) {
     git(scratch.dir, [`--git-dir=${scratch.bare}`, 'update-index', '-z', '--index-info'],
-      { env: { ...scratch.bareEnv, GIT_INDEX_FILE: scratch.rulesIndex }, input: sparse.join('\0') + '\0' });
+      { env: { ...scratch.bareEnv, GIT_INDEX_FILE: scratch.rulesIndex }, input: Buffer.concat(sparse.flatMap((record) => [record, Buffer.alloc(1)])) });
   }
   return tracked;
 }
@@ -300,8 +336,8 @@ const converts = (values) => CONVERSIONS.some((name) => !inactive(values?.[name]
 function attributes(cwd, before, after, env, paths) {
   const found = new Map();
   if (!paths.length) return found;
-  const out = split0(git(cwd, [...before, 'check-attr', '-z', '--stdin', ...after, ...CONVERSIONS],
-    { env, input: paths.join('\0') + '\0' }).stdout);
+  const out = splitNames(git(cwd, [...before, 'check-attr', '-z', '--stdin', ...after, ...CONVERSIONS],
+    { env, input: joinNames(paths) }).stdout);
   for (let i = 0; i + 2 < out.length; i += 3) {
     if (!found.has(out[i])) found.set(out[i], {});
     found.get(out[i])[out[i + 1]] = out[i + 2];
@@ -310,7 +346,10 @@ function attributes(cwd, before, after, env, paths) {
 }
 
 // Every filter driver setting, with where it came from. Only a driver from global or system
-// config, read from a file outside this repository, can't have been planted from inside it.
+// config, read from a file outside this repository, can't have been planted from inside it. A
+// driver set in the repository too (as `git lfs install --local` does) is trusted when its keys and
+// values are exactly those of one trusted definition: Git then runs the trusted driver unchanged. An
+// extra, missing or different key keeps it untrusted (Review Q10).
 function filterDrivers(top, common) {
   const r = git(top, ['config', '--show-scope', '--show-origin', '-z', '--get-regexp', '^filter\\.'], { allowFail: true });
   if (r.status !== 0 && r.status !== 1) throw new Error(`checkChange: git config failed: ${String(r.stderr).trim()}`);
@@ -318,7 +357,8 @@ function filterDrivers(top, common) {
   const out = r.stdout.toString('utf8').split('\0');
   for (let i = 0; i + 2 < out.length; i += 3) {
     const [scope, origin, setting] = [out[i], out[i + 1], out[i + 2]];
-    const key = setting.split('\n')[0];
+    const newline = setting.indexOf('\n');
+    const key = newline < 0 ? setting : setting.slice(0, newline);
     const last = key.lastIndexOf('.');
     if (last < 'filter.'.length) continue;
     const name = key.slice('filter.'.length, last);
@@ -329,7 +369,14 @@ function filterDrivers(top, common) {
       trusted = !inside(file, realpathSync(top)) && !inside(file, common);
     }
     if (!drivers.has(name)) drivers.set(name, []);
-    drivers.get(name).push({ trusted, where: `${scope} config (${origin})` });
+    drivers.get(name).push({ trusted, scope, where: `${scope} config (${origin})`, setting: [key.slice(last + 1), newline < 0 ? null : setting.slice(newline + 1)] });
+  }
+  const keyed = (list) => list.map((d) => JSON.stringify(d.setting)).sort().join('\n');
+  const same = (a, b) => keyed(a) === keyed(b);
+  for (const list of drivers.values()) {
+    const others = list.filter((d) => !d.trusted);
+    const definitions = ['system', 'global'].map((scope) => list.filter((d) => d.trusted && d.scope === scope)).filter((d) => d.length);
+    if (others.length && definitions.some((definition) => same(others, definition))) for (const d of others) d.trusted = true;
   }
   return drivers;
 }
@@ -350,7 +397,22 @@ function judgeConversions(top, scratch, base, paths, tree) {
   const drivers = filterDrivers(top, scratch.common);
   let withInfo;
   const refuse = (path, why) => cannotJudge(`can't judge ${JSON.stringify(path)}: ${why}`);
+  // Which setting makes Git's own lookup differ from the one on disk. Named only when it can be
+  // told apart, never guessed (Review J4).
+  const sourceOf = (path, name, now) => {
+    if (git(top, ['config', '--get', 'attr.tree'], { allowFail: true }).stdout.toString('utf8').trim()) return 'the attr.tree setting';
+    withInfo ??= attributes(top, ['-c', `core.attributesFile=${scratch.noAttributes}`], [],
+      { ...scratch.env, GIT_ATTR_NOSYSTEM: '1' }, list);
+    if (withInfo.get(path)?.[name] === now) return 'core.attributesFile or the system attributes file';
+    if (existsSync(join(scratch.common, 'info', 'attributes'))) return '.git/info/attributes';
+    return 'an attribute source that could not be identified';
+  };
   for (const path of list) {
+    // Only a name Git could convert is refused for its bytes: one that is merely there is not part
+    // of the change (Review J5).
+    if (isBad(path) && [starting, disk, effective].some((found) => converts(found.get(path)))) {
+      throw badName(path, ' and a conversion attribute applies to it');
+    }
     for (const name of CONVERSIONS) {
       const was = starting.get(path)?.[name];
       const now = disk.get(path)?.[name];
@@ -363,10 +425,7 @@ function judgeConversions(top, scratch, base, paths, tree) {
         }
       }
       if (applied !== now) {
-        withInfo ??= attributes(top, ['-c', `core.attributesFile=${scratch.noAttributes}`], [],
-          { ...scratch.env, GIT_ATTR_NOSYSTEM: '1' }, list);
-        const source = withInfo.get(path)?.[name] !== now ? '.git/info/attributes' : 'core.attributesFile or the system attributes file';
-        throw refuse(path, `its ${name} attribute comes from ${source}, not from a .gitattributes file of the starting commit`);
+        throw refuse(path, `its ${name} attribute comes from ${sourceOf(path, name, now)}, not from a .gitattributes file of the starting commit`);
       }
       if (!inactive(now) && now !== was) {
         throw refuse(path, `its ${name} attribute comes from a .gitattributes rule that is not in the starting commit`);
@@ -427,10 +486,10 @@ function compare(top, base, scratch, candidates, attrs) {
     const batch = candidates.filter((path) => !path.endsWith('/') && !attrs.dest(path));
     if (batch.length) {
       const add = git(top, ['--literal-pathspecs', 'add', '-N', '-f', '--sparse', '--ignore-errors',
-        '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: batch.join('\0') + '\0', allowFail: true });
+        '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: joinNames(batch), allowFail: true });
       if (add.status !== 0 && add.status !== 1) throw new Error(`checkChange: git add failed: ${String(add.stderr).trim()}`);
       // Even an identical restoration can be indexed without appearing in either stream.
-      const indexed = new Set(split0(git(top, ['ls-files', '-z'], { env }).stdout));
+      const indexed = new Set(splitNames(git(top, ['ls-files', '-z'], { env }).stdout));
       remaining = candidates.filter((path) => !indexed.has(path));
       entries = readEntries(top, base, env, unpaired);
     }
@@ -440,10 +499,20 @@ function compare(top, base, scratch, candidates, attrs) {
   const split = new Set([...entries.values()]
     .filter((e) => (e.status === 'D' && attrs.source(e.path)) || (e.status === 'A' && attrs.dest(e.path)))
     .map((e) => e.path));
-  const paired = { pathspecs: [...split].map((path) => `:(exclude,literal)${path}`) };
-  const result = readEntries(top, base, env, paired);
+  // Not by one pathspec per path: thousands of them overflow the command line (Review J3). The
+  // paired diffs run against a tree without the removed paths, over an index without the added ones.
+  let against = base;
+  if (split.size) {
+    const dropped = joinNames([...split]);
+    const rest = { ...env, GIT_INDEX_FILE: join(scratch.dir, 'tree-index') };
+    git(top, ['read-tree', base], { env: rest });
+    git(top, ['update-index', '-z', '--force-remove', '--stdin'], { env: rest, input: dropped });
+    against = git(top, ['write-tree', '--missing-ok'], { env: rest }).stdout.toString('utf8').trim();
+    git(top, ['update-index', '-z', '--force-remove', '--stdin'], { env, input: dropped });
+  }
+  const result = readEntries(top, against, env);
   for (const path of split) result.set(path, { path, status: entries.get(path).status });
-  return { entries: result, stats: diff(top, base, '--numstat', env, paired), remaining, split };
+  return { entries: result, stats: diff(top, against, '--numstat', env), remaining, split };
 }
 
 const hasNul = (buf) => buf.subarray(0, BINARY_PROBE).includes(0);
@@ -476,6 +545,28 @@ function readBase(top, base, path) {
   return r.status === 0 ? r.stdout : Buffer.alloc(0);
 }
 
+// Blobs by object ID, one Git process for the whole list: a process per file would cost seconds
+// for thousands of moved files (Review J3). An object that can't be read is empty, as in `stored`.
+const BLOB_BATCH = 200;
+function readBlobs(top, oids) {
+  const out = git(top, ['cat-file', '--batch'], { input: oids.join('\n') + '\n' }).stdout;
+  const blobs = [];
+  let at = 0;
+  for (const oid of oids) {
+    const eol = out.indexOf(10, at);
+    const [name, type, size] = out.subarray(at, eol).toString('utf8').split(' ');
+    if (name !== oid) throw new Error(`checkChange: git cat-file answered for ${name}, not ${oid}`);
+    if (type === 'missing') {
+      blobs.push(Buffer.alloc(0));
+      at = eol + 1;
+    } else {
+      blobs.push(out.subarray(eol + 1, eol + 1 + Number(size)));
+      at = eol + 1 + Number(size) + 1;
+    }
+  }
+  return blobs;
+}
+
 // The starting commit's entries: path → { mode, oid }. Blobs are read by object ID (Review H5).
 function readTree(top, base) {
   const tree = new Map();
@@ -483,7 +574,7 @@ function readTree(top, base) {
   for (let start = 0, end = out.indexOf(0); end !== -1; start = end + 1, end = out.indexOf(0, start)) {
     const tab = out.indexOf(9, start);
     const [mode, , oid] = out.subarray(start, tab).toString('utf8').split(' ');
-    tree.set(strictText(out.subarray(tab + 1, end)), { mode, oid });
+    tree.set(nameOf(out.subarray(tab + 1, end)), { mode, oid });
   }
   return tree;
 }
@@ -539,9 +630,9 @@ const samePath = (a, b) => {
 // another way (.git/info/exclude, a new .gitignore, a line added to an old one, an excludes file set
 // in the copy's own config) is returned as an untracked file (brief RI10, Q8).
 function untrustedIgnored(top, base) {
-  const ignored = split0(git(top, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).stdout).filter(Boolean);
+  const ignored = splitNames(git(top, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).stdout).filter(Boolean);
   if (ignored.length === 0) return [];
-  const startingIgnores = new Set(split0(git(top, ['ls-tree', '-r', '-z', '--name-only', base]).stdout).filter((p) => p === '.gitignore' || p.endsWith('/.gitignore')));
+  const startingIgnores = new Set(splitNames(git(top, ['ls-tree', '-r', '-z', '--name-only', base]).stdout).filter((p) => p === '.gitignore' || p.endsWith('/.gitignore')));
   const personal = globalExcludes(top);
   // Git removes one final CR, then strips only unescaped ASCII spaces.
   const normalizeRule = (line) => {
@@ -569,7 +660,7 @@ function untrustedIgnored(top, base) {
 
   // check-ignore -v -z prints source, line, pattern and path for each path, in input order.
   const decide = (paths) => {
-    const out = split0(git(top, ['check-ignore', '-v', '-z', '--no-index', '--stdin'], { input: paths.join('\0') + '\0', allowFail: true }).stdout);
+    const out = splitNames(git(top, ['check-ignore', '-v', '-z', '--no-index', '--stdin'], { input: joinNames(paths), allowFail: true }).stdout);
     const rules = new Map();
     for (let i = 0; i + 3 < out.length; i += 4) rules.set(out[i + 3], { source: out[i], pattern: out[i + 2] });
     return paths.filter((p) => !rules.has(p) || !trusted(rules.get(p)));
@@ -577,31 +668,63 @@ function untrustedIgnored(top, base) {
 
   const result = [];
   for (const entry of decide(ignored)) {
-    if (!entry.endsWith('/')) {
+    if (!bytesOf(entry).toString('latin1').endsWith('/')) {
       result.push(entry);
       continue;
     }
+    // A name Git can't be given as an argument can't be listed, so it can't be judged (Review J5).
+    if (isBad(entry)) throw badName(entry);
     // A hidden folder: look at each file in it, since a starting rule may still cover some of them.
-    const inside = split0(git(top, ['ls-files', '-z', '--others', '--', entry]).stdout).filter(Boolean);
+    const inside = splitNames(git(top, ['ls-files', '-z', '--others', '--', entry]).stdout).filter(Boolean);
     if (inside.length) result.push(...decide(inside));
   }
   return result;
+}
+
+// The work tree Git reports for `dir`. A core.worktree in this repo's own config can name any other
+// folder, such as a clean checkout of the starting commit, and every comparison would then judge
+// that folder. It is accepted only when it names the folder that holds `.git` (Review J2).
+function workTree(dir) {
+  const probe = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, env: gitEnv(), encoding: 'utf8' });
+  if (probe.error || probe.status !== 0) throw new Error(`checkChange: ${dir} is not inside a git work tree`);
+  const top = probe.stdout.trim();
+  const set = spawnSync('git', ['config', '--show-scope', '--show-origin', '-z', '--get-regexp', '^core\\.worktree$'],
+    { cwd: dir, env: gitEnv(), encoding: 'utf8' });
+  const out = set.status === 0 ? set.stdout.split('\0') : [];
+  for (let i = 0; i + 2 < out.length; i += 3) {
+    const [scope, origin, setting] = [out[i], out[i + 1], out[i + 2]];
+    // Git ignores the setting outside the repository's own config.
+    if (scope === 'global' || scope === 'system') continue;
+    let holder = null;
+    try {
+      for (let at = realpathSync(dir); holder === null; at = resolve(at, '..')) {
+        if (existsSync(join(at, '.git'))) holder = at;
+        else if (resolve(at, '..') === at) break;
+      }
+    } catch { /* no folder to compare with */ }
+    if (holder === null || !samePath(holder, top)) {
+      throw cannotJudge(`can't judge this folder: core.worktree is set in ${scope} config (${origin}) to ${setting.slice(setting.indexOf('\n') + 1)}, `
+        + `so Git compares ${top} instead of ${holder ?? 'the folder that holds .git'}`);
+    }
+  }
+  return top;
 }
 
 // Every file that differs between `base` and the files on disk: `[{ path, status, from?, added,
 // removed }]`, sorted by path. status is A, M, D or R; a rename carries its old name in `from`.
 // Throws when a file Git could convert can't be judged (Q6).
 export function listChanges(dir, base) {
-  const probe = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, env: gitEnv(), encoding: 'utf8' });
-  if (probe.error || probe.status !== 0) throw new Error(`checkChange: ${dir} is not inside a git work tree`);
-  const top = probe.stdout.trim();
+  const top = workTree(dir);
   const sha = git(top, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { allowFail: true });
   if (sha.status !== 0) throw new Error(`checkChange: base "${base}" is not a commit in ${top}`);
   const baseSha = sha.stdout.toString('utf8').trim();
 
   const tree = readTree(top, baseSha);
-  const untracked = split0(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
+  const untracked = splitNames(git(top, ['ls-files', '-z', '--others', '--exclude-standard']).stdout).filter(Boolean);
   const candidates = [...untracked, ...untrustedIgnored(top, baseSha)];
+  // A candidate is part of the change, so its name must be one that can be judged (Review J5).
+  const unreadable = candidates.find(isBad);
+  if (unreadable !== undefined) throw badName(unreadable);
   let compared;
   let attrs;
   const scratch = openScratch(top);
@@ -654,10 +777,15 @@ export function listChanges(dir, base) {
     }
   }
   // A converted removal has only the stored blob (G4); a converted addition, only the disk bytes.
+  const removals = [...split].filter((path) => entries.get(path).status === 'D');
+  for (let from = 0; from < removals.length; from += BLOB_BATCH) {
+    const chunk = removals.slice(from, from + BLOB_BATCH);
+    const blobs = readBlobs(top, chunk.map((path) => tree.get(path).oid));
+    chunk.forEach((path, i) => Object.assign(entries.get(path), { added: 0, removed: sideLines(blobs[i]) }));
+  }
   for (const path of split) {
     const entry = entries.get(path);
-    if (entry.status === 'D') Object.assign(entry, { added: 0, removed: sideLines(stored(path)) });
-    else Object.assign(entry, { added: sideLines(readDisk(top, path)), removed: 0 });
+    if (entry.status !== 'D') Object.assign(entry, { added: sideLines(readDisk(top, path)), removed: 0 });
   }
   for (const entry of entries.values()) {
     if (entry.added === undefined) throw invalidStat('missing statistics: ' + entry.path);
@@ -721,6 +849,8 @@ export function checkChange({ dir, base, files, step } = {}) {
   if (!STEPS.has(step)) throw new Error(`checkChange: step must be "tests" or "build", not ${JSON.stringify(step)}`);
   if (!Array.isArray(files) || files.some((f) => typeof f !== 'string')) throw new Error('checkChange: files must be a list of text');
   if (typeof dir !== 'string' || typeof base !== 'string') throw new Error('checkChange: dir and base must be text');
+  // Before any file is read, so settings can't come from a folder the check was moved to (J2).
+  try { workTree(dir); } catch (err) { if (err.cannotJudge) throw err; }
   const settings = readSettings(dir);
   const changes = listChanges(dir, base);
 

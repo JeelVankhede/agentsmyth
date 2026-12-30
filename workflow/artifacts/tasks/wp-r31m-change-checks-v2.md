@@ -103,6 +103,10 @@ IDs follow the plan's Repo Impact Map, as the Review's F5 lists them. Part C row
 | R10, R1, R2, R5, R8, R16, RI3, RI7 | test/run-change-tests.mjs (Part F) | `rule-H1-*`, `rule-Q6-*`, `list-Q6-lfs-normal`, `list-H2-*` to `size-H9-*`, `list-F-racy-private-index`, and Q6 fixtures for the F1, G1, G5 and Q3/Q5 checks |
 | RI9 | CHANGELOG.md (Part F) | One line for the refusal |
 | R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md (Part F) | The Part F record |
+| R1, R2, R3, R5, R7, R8, R16, RI1, RI4, RI7, RI8 | bin/lib/change.mjs (Part G) | J1–J6 and Q10. No replace refs, a refusal for a moved work tree, no per-path pathspecs and one batched blob read, the lookup repo's `core.ignorecase`, names kept as bytes, `GIT_ATTR_SOURCE` dropped, and a local driver identical to a trusted one |
+| R10, R1, R2, R5, R8, R16, RI1, RI4, RI7, RI8 | test/run-change-tests.mjs (Part G) | `rule-J1-*`, `rule-J2-*`, `list-J2-*`, `list-J3-*`, `list-J4-*`, `rule-J4-*`, `list-J5-*`, `env-J6-*` and `rule-Q10-*` |
+| RI9 | CHANGELOG.md (Part G) | The refusal line, for Q10 and J2 |
+| R11 | workflow/artifacts/tasks/wp-r31m-change-checks-v2.md (Part G) | The Part G record |
 
 ## Implementation Log
 
@@ -739,3 +743,98 @@ Build Part F complete on 2026-12-30. H1–H9 are fixed, each with a red-first ch
 ### Part F questions — decisions
 
 Recorded by the orchestrator (Claude Code) on 2026-12-30 under the standing delegation for this release's checkpoint decisions. Q8: option (a), refuse, as built — it follows the Q6 trust list. Q9: keep, as built — a global-scope driver defined in a file inside the worktree or Git folder is untrusted. The orchestrator re-ran its probes at this build: a filter rule in `.git/info/attributes` and a driver in local config both refuse to judge and name the path and source; a base `.gitattributes` rule with a global driver is judged (pure move `too-big:901`, `head -n 1` attack `too-big:1801`); the strictness probe threw on none of its 8 states; the safety probe left the real index, objects, status and scratch unchanged; the CI mirror passed (148/148 change checks).
+
+## Part G — hardening slice, round 4 fixes
+
+Build, 2026-12-30. `git status --short` showed a clean tree on `feat/wp-r31m-v2-hardening` at `bc73275`. Review Round 4 in `workflow/artifacts/reviews/wp-r31m-change-checks-v2.md` holds this package on J1–J3 and lists J4–J6 and Q10. I rebuilt the state by hand from the artifacts, as restore-context describes (no tool run): the v2 brief, plan, task and review exist, and the review is `blocked` on J1, J2 and J3. Entry gate `node bin/cli.mjs check --phase build --slug wp-r31m-change-checks` exited 0, `check-council-record: ok`.
+
+### Round 4 decisions
+
+- Fix all six (the user decided in chat on 2026-12-30 to fix every finding in this package).
+- Q10 (orchestrator, under the standing delegation): option (b). A filter driver defined in repo-local config is trusted when every one of its keys and values exactly matches a trusted global or system definition of the same driver (as `git lfs install --local` writes). Any extra, missing or different key keeps it untrusted.
+
+### Scope (Part G)
+
+- `bin/lib/change.mjs` — J1–J6 and Q10 — IDs: R1, R2, R3, R5, R7, R8, R16, RI1, RI4, RI7, RI8
+- `test/run-change-tests.mjs` — red-first checks for J1–J6 and Q10 — IDs: R10, R1, R2, R5, R8, R16, RI1, RI4, RI7, RI8
+- `workflow/artifacts/tasks/wp-r31m-change-checks-v2.md` — Part G evidence — IDs: R11
+- `CHANGELOG.md` — the refusal line, for Q10 and J2 — IDs: RI9
+
+Each new check ran first on a copy of the `bc73275` library, then on the fixed one. Every Git trial ran in a scratch repo under `$TMPDIR/r31g`, with its own `HOME`, an empty global config file and `GIT_CONFIG_NOSYSTEM=1`. None ran with this repository or worktree as its Git repository. No dispatch or waiver.
+
+### Regression Evidence (Part G)
+
+Git 2.46.0, Node v24.11.0, macOS (APFS). Red command: `node test/run-change-tests.mjs` from `$TMPDIR/r31g/red`, a copy of this worktree's `bin/` (clean at `bc73275`), `package.json` and the Part G suite. Exit 1, `153/164 change checks passed`, `11 check(s) failed`. Green command: `npm run change:test` in the worktree, exit 0, `164/164 change checks passed`, no skips. The suite had 148 checks before this part, so Part G adds 16.
+
+| Check | Expected and observed green (exit 0) | Observed red on bc73275 (exit 1) and reason |
+|---|---|---|
+| rule-J1-replace-base | Base with `workflow/config/locked.yaml` and `src/a.mjs`. Edit the locked file, write 1,500 lines to `src/a.mjs`, plan `src/**`, then `git replace <base> <fake commit of the current tree>`. Every state: `outside-plan` and `protected` on the locked file, and `too-big` | `got [nothing-changed]` in all three states. Every diff read the replacement, which holds what is on disk |
+| rule-J2-core-worktree-local | Same edits, then `core.worktree` in `.git/config` set to a sibling folder holding the base files and a `.git` file that points at the real Git folder. Every state, for `checkChange` and `listChanges`: throws `can't judge … core.worktree is set in local config (file:.git/config)` | `checkChange` returned `nothing-changed` and `listChanges` returned `[]` in all three states. `rev-parse --show-toplevel` printed the sibling folder |
+| rule-J2-core-worktree-worktree | Same with `extensions.worktreeConfig` and `core.worktree` in `config.worktree`. Throws naming `worktree config (file:.git/config.worktree)` | Same as above |
+| list-J2-normal-worktrees | Guard. A `core.worktree` naming the real folder is still judged (`M src/a.mjs +1-1`). A linked worktree under a main repo that has a planted `core.worktree` is judged too (`M src/a.mjs +1-1`) | Passed on bc73275 too |
+| list-J3-many-converted-moves | 6,000 files under a `*.bin working-tree-encoding=UTF-8` base rule, in a 200-character folder, moved to another 200-character folder. Unstaged and staged: 12,000 entries, 6,000 `D -1` and 6,000 `A +1` | `checkChange: Git comparison failed: checkChange: git could not start: spawnSync git E2BIG` |
+| list-J4-ignorecase-mismatch | Base rule `*.TXT filter=pass`, global driver, `core.ignorecase` set opposite to the file system's. `a.txt` untouched, `b.txt` new. Every state: `[A b.txt +5-0]`, no throw | `can't judge "a.txt": its filter attribute comes from .git/info/attributes` in all three states. No such file exists |
+| rule-J4-attr-tree-source | A local `attr.tree` naming a planted tree with `*.big filter=cut`. Every state throws `its filter attribute comes from the attr.tree setting` | Threw, but named `.git/info/attributes` |
+| list-J5-untouched-invalid-name | Base blob named `caf\xe9.txt` (Latin-1), kept out of the worktree with skip-worktree. Edit `src/a.mjs`. Every state: `[M src/a.mjs +1-1]`, and no finding under plan `src/**` | `can't judge caf\xe9.txt: the name is not valid UTF-8 (bytes 636166e92e747874)` in all three states |
+| list-J5-invalid-name-converted | Same name under a base `*.txt filter=pass` rule. Every state throws `… (bytes 636166e92e747874) and a conversion attribute applies to it` | Threw without the second half |
+| list-J5-invalid-name-in-diff | Guard. The name removed from the index and the disk, so it is a deletion. Every state: the same refusal as H5 | Passed on bc73275 too |
+| list-J5-disk-names | An untracked name that is not valid UTF-8 refuses. An ignored one with no starting rule refuses. An ignored one under a starting `.gitignore` rule is judged (`[M src/a.mjs +1-1]`). A stand-in `git` adds the name to the `ls-files --others` listings, because APFS can't hold the name | Third case threw `can't judge src/b\xe9.js: the name is not valid UTF-8`. The first two passed |
+| env-J6-attr-source | `GIT_ATTR_SOURCE=HEAD` in the environment. Every state: `[M src/a.mjs +1-1]` | `git check-attr failed: fatal: bad --attr-source or GIT_ATTR_SOURCE` in all three states |
+| rule-Q10-identical-local-copy | A pointer driver in global config, its two keys copied unchanged into `.git/config`, then a pointer edit. `[M a.big +901-3]`, `too-big` at 904 | `can't judge "a.big": its filter driver "ptr" is defined in local config (file:.git/config), not in global or system config` |
+| rule-Q10-local-copy-one-value-differs, -extra-key, -missing-key | Guards. A copy with a trailing space on `smudge`, with an extra `filter.ptr.required`, or without `smudge`: each throws `defined in local config` | Passed on bc73275 too |
+
+Not in the table: the red output for `rule-J1-replace-base` and the others was read from `$TMPDIR/r31g/red-run3.log`. The first red run (`red-run2.log`) had 10 failures; the eleventh is `list-J5-disk-names`, added after it.
+
+### Changed expectations (Part G)
+
+None. No existing check changed. The Part F suite passes unchanged on the fixed library.
+
+### Implementation and trials (Part G)
+
+- J1. `gitEnv` sets `GIT_NO_REPLACE_OBJECTS=1`. Every Git call reads its environment from there, including the bare lookup repo, the private-index calls and the recount. Tried, not covered by a check: a graft on a later commit (`.git/info/grafts`) changes nothing (first row of `trials-g.mjs`, `M src/a.mjs +1-1` on bc73275 and on the fix). A graft changes parents, and this check compares the starting commit's tree.
+- J2. A new `workTree(dir)` runs `rev-parse --show-toplevel`, then lists `core.worktree` with scope and origin. In `explore1.mjs`, Git ignored `core.worktree` in global config and in an included file (the top stayed the real folder), and honoured it in `.git/config` and in `config.worktree`. For a setting listed in any scope other than global or system, the folder holding `.git` (found by walking up from the real path of `dir`) must be the top Git reports. If not, it throws naming the setting, its source, and both folders. `checkChange` calls it before `readSettings`, so settings can't come from the redirected folder. `listChanges` calls it too. A separate git dir sets no `core.worktree` (`explore1.mjs`) and is judged (`trials-g.mjs`: `M src/a.mjs +1-1`, also from a subfolder). A linked worktree ignores the main repo's value (`explore1.mjs`).
+- J3. The paired diffs no longer take one exclude pathspec per converted path. `compare` builds a scratch tree from the base without those paths (`read-tree`, `update-index --force-remove --stdin`, `write-tree --missing-ok`, on a scratch index) and removes the same paths from the private index. The paired name diff and statistics run against that tree. `cost3.mjs` with the review's setup (`*.bin filter=pass -text`, global `cat` driver, 6,000 files in a 200-character folder, moved): bc73275 threw E2BIG in all three states; the fix judged 12,000 entries and 12,000 lines in 1,224, 1,161 and 1,160 ms (unstaged, staged, committed). The first version of the fix was correct but took 27,570, 27,716 and 29,706 ms (encoding variant, same three states). A CPU profile of a 2,000-file run put 37 s of its total in `spawnSync`, from one `cat-file` process per removed path. Converted removals are now read through `cat-file --batch`, 200 objects per process. The check uses `working-tree-encoding=UTF-8` so that it does not spend 12 s running `cat` 6,000 times to build its repo (the filter variant: setup 11.7 s, staging 11.8 s). Sparse cone repos with and without a sparse index, with a converted move inside the cone and rules files outside it, gave identical results on bc73275 and the fix (`sparse.mjs`, 6 rows).
+- J4. The lookup repo gets the checked repo's `core.ignorecase` (read as a bool, default false). The source named in a refusal is now decided in this order: an `attr.tree` setting; the global or system attributes file, when removing `.git/info/attributes` leaves the disk result unchanged; `.git/info/attributes`, only when that file exists; otherwise "an attribute source that could not be identified".
+- J5. Names are bytes. A name that is valid UTF-8 is its text; any other becomes `\0` plus the hex of its bytes, which a real name can't equal. Lists of tracked, base, ignored and index names keep such names, and they go back to Git as the same bytes. A name is refused when it is in a diff entry, a candidate (untracked, or ignored without a starting rule; an ignored folder with such a name can't be listed, so it refuses), or when a lookup finds a `filter` or `working-tree-encoding` attribute for it. `trials-g.mjs` with a stand-in `git`: untracked refuses, ignored with no rule refuses, an ignored folder with no rule refuses, an ignored file or folder under a starting `.gitignore` rule is judged. The same rows on bc73275 all refused. A real file with such a name can't be made on APFS, so the real-disk variant has not run here.
+- J6. `GIT_ATTR_SOURCE` is removed from `gitEnv`'s result (any letter case). `trials-g.mjs`: with `HEAD`, the starting commit's SHA and `nonesuch`, the fix returned `M src/a.mjs`; bc73275 threw for `HEAD` and `nonesuch`. Not tried: a value that names a planted tree, which is now dropped like the others.
+- Q10. `filterDrivers` keeps each setting's key and value. After the scan, a driver's untrusted settings become trusted when their set of keys and values equals the set of one trusted scope (system, or global). A different, extra or missing key leaves them untrusted, as the three guards show.
+
+### Questions (Part G)
+
+- **Q11 — how much of a `core.worktree` is refused.** The decision for J2 says to refuse when `core.worktree` comes from a source the repo can plant. Built: refuse only when the work tree it names is not the folder holding `.git`. A `core.worktree` naming the real folder is judged (`list-J2-normal-worktrees`), because it moves nothing. Options: (a) refuse every local or worktree-scope `core.worktree`, however it resolves; (b) as built. Recommend (b). A normal repo and a linked worktree never set it (`explore1.mjs`), so (a) only adds refusals for harmless values, but it is the stricter reading. Evidence: `list-J2-normal-worktrees`, `workTree` in `bin/lib/change.mjs`.
+  - Decision: (b), as built. Recorded by the orchestrator (Claude Code) on 2026-12-30 under the standing delegation for this release's checkpoint decisions.
+
+Does not block Review. No waiver.
+
+### Architecture Notes (Part G)
+
+- Senior Engineer. The exports, findings and synchronous errors stay the same. One new kind of refusal is a moved work tree, and the refusal for a name that is not valid UTF-8 is narrower: before, any such name in the base refused. The change is in `bin/lib/change.mjs` only. `command.mjs` and `config.mjs` are untouched. `readSettings` and `config.mjs`'s `resolveRoots` use the same `rev-parse --show-toplevel`, so `checkChange` now runs the work-tree guard first and nothing is read from a redirected folder.
+- Residual risk. A `.git/commondir` file planted in a main Git folder, or a planted `objects/info/alternates`, can also redirect what Git reads. Neither was tried; they need the same writable `.git` as J1 and J2. The J2 guard checks only `core.worktree`. The J5 real-disk variant, and Windows, have not run (the suite skips the stand-in `git` check on Windows, as it needs a shebang script, and the J3 check on Windows, where 200-character folder names exceed the path limit). Windows evidence stays with Ship. `list-J5-disk-names` stands in for the file with a changed listing, so a real Git listing a real bad name was not seen here.
+- Cost. J3's batch read keeps up to 200 blobs in memory at once. Four extra Git processes when `split` is not empty (`read-tree`, `update-index`, `write-tree` on the scratch index, and `update-index` on the private one), against one per converted path before.
+- Interface and quality checks ran. Real Git covers each J1–J6 fixture, in the states each check names (J3: unstaged and staged). No dependency or credential change.
+- Scope fence passed. `git status --short` showed only `CHANGELOG.md`, `bin/lib/change.mjs`, `test/run-change-tests.mjs` and this task as modified. All four are in Scope (Part G). `git ls-files --others --exclude-standard -- bin test src` was empty. `git diff --check` exited 0.
+
+### Command Results (Part G)
+
+All commands ran at the worktree root unless noted. The suites build their own scratch repos under the OS temp folder.
+
+| Command | Area | Exit | Last line or evidence |
+|---|---|---|---|
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Entry | 0 | check-council-record: ok |
+| node test/run-change-tests.mjs | Red, bc73275 library in `$TMPDIR/r31g/red` | 1 | 11 check(s) failed |
+| npm run build | Final | 0 | copied  bin/prompts.mjs |
+| npm run change:test | Final | 0 | 164/164 change checks passed |
+| npm run verify:test | Final | 0 | 87/87 verify checks passed |
+| npm run root-resolution:test | Final | 0 | 28/28 root-resolution drift checks passed |
+| npm run violations:test | Final | 0 | attribution sweep: 123/123 council and lifecycle fixtures emit exactly one error |
+| npm run conformance:test | Final | 0 | 58/58 conformance checks passed |
+| node bin/cli.mjs check --phase build --slug wp-r31m-change-checks | Final | 0 | check-council-record: ok |
+| git diff --numstat 26fc140 -- bin test src | Size | 0 | `bin/lib/change.mjs` 464 added, 109 removed. `test/run-change-tests.mjs` 748 added, 62 removed |
+| git ls-files --others --exclude-standard -- bin test src | Size | 0 | Empty |
+| git diff --check | Scope | 0 | No output |
+
+Slice 2 totals 1,383 changed lines against 26fc140 (464 + 109 + 748 + 62), 117 below the 1,500 warning. `npm run validate` runs last, after this record. Its result is in the handoff message.
+
+### Phase Completion Log (Part G)
+
+Build Part G complete on 2026-12-30. J1–J6 are fixed, each with a red-first check, and Q10 is implemented as decided. Q11 is decided (b). Next phase Review, Round 5.
