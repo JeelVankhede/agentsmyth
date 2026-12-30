@@ -353,3 +353,15 @@ items:
     next_action: "Decide before WP-R31d/WP-R31r cut loop packages: under Q1 every non-generated line counts toward too-big, tests included. WP-R31m itself is 1,585 changed lines against the 800 default, 836 of them its test suite, so a package with a full test suite cannot pass its own check. Options: keep it and cut packages smaller; count tests separately or not at all; or raise the default. A product decision for the user."
     status: open
     first_seen_run: wp-r31m-change-checks-v1
+  - id: OI-136
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 brief T9. A worktree name ending in a space loses its profile and the diff fails with spawnSync git ENOENT. Preserve the final space when decoding git rev-parse --show-toplevel in bin/lib/config.mjs:53 and bin/lib/change.mjs:269. Test nested lookup, local settings and the diff from a scratch worktree with that name."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2
+  - id: OI-137
+    source: follow-up
+    owner: workflow owner
+    next_action: "WP-R31m v2 brief T9. A personal excludes filename ending in a tab makes a global ignore appear as outside-plan. Preserve the tab when reading git config --global --path --get core.excludesFile in bin/lib/change.mjs:207. Test the trusted personal rule and an untrusted local override in separate scratch repos."
+    status: open
+    first_seen_run: wp-r31m-change-checks-v2
